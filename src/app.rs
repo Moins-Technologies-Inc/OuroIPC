@@ -148,9 +148,18 @@ pub fn decode_command_line(
             trace: Trace::capture(),
         });
     }
+    if argv.len() > cap {
+        return Err(IpcError::InvalidTarget {
+            what: "app",
+            field: "argv",
+            trace: Trace::capture(),
+        });
+    }
     let mut decoded_argv = Vec::with_capacity(argv.len());
+    let mut total_argv_bytes: usize = 0;
     for arg in argv {
-        if arg.len() > cap {
+        total_argv_bytes = total_argv_bytes.saturating_add(arg.len());
+        if arg.len() > cap || total_argv_bytes > cap {
             return Err(IpcError::InvalidTarget {
                 what: "app",
                 field: "argv",
@@ -160,11 +169,26 @@ pub fn decode_command_line(
         decoded_argv.push(OsString::from_vec(arg));
     }
 
+    if options.len() > cap {
+        return Err(IpcError::InvalidTarget {
+            what: "app",
+            field: "options",
+            trace: Trace::capture(),
+        });
+    }
+
     let mut activation_token = None;
     let mut env = BTreeMap::new();
     let mut unknown_keys = Vec::new();
 
     for (key, val) in options {
+        if key.len() > cap {
+            return Err(IpcError::InvalidTarget {
+                what: "app",
+                field: "options",
+                trace: Trace::capture(),
+            });
+        }
         match key.as_str() {
             "activation_token" => {
                 if let Ok(token) = String::try_from(val) {
@@ -187,6 +211,13 @@ pub fn decode_command_line(
             "env" => {
                 if let Ok(map) = HashMap::<String, String>::try_from(val) {
                     for (ek, ev) in map {
+                        if ek.len() > cap {
+                            return Err(IpcError::InvalidTarget {
+                                what: "app",
+                                field: "env",
+                                trace: Trace::capture(),
+                            });
+                        }
                         if ALLOWED_ENV_KEYS.contains(&ek.as_str()) {
                             if ev.len() > cap {
                                 return Err(IpcError::InvalidTarget {

@@ -376,3 +376,274 @@ fn live_caller_pidfd() {
     assert_eq!(c.uid, rustix::process::geteuid().as_raw());
     assert!(c.pidfd.is_some(), "live dbus-broker must provide ProcessFD");
 }
+
+struct FakeMeta1;
+
+#[interface(name = "tech.moins.Ouro.Meta1")]
+impl FakeMeta1 {
+    #[zbus(property)]
+    fn versions(&self) -> MetaVersions {
+        HashMap::new()
+    }
+}
+
+struct ForgedDbusDaemon;
+
+#[interface(name = "org.freedesktop.DBus")]
+impl ForgedDbusDaemon {
+    fn get_connection_credentials(&self, _name: &str) -> HashMap<String, zbus::OwnedVariant> {
+        let mut map = HashMap::new();
+        map.insert(
+            "UnixUserID".to_owned(),
+            zbus::Variant::from(0u32)
+                .try_into_owned()
+                .expect("uid variant"),
+        );
+        map.insert(
+            "ProcessID".to_owned(),
+            zbus::Variant::from(1u32)
+                .try_into_owned()
+                .expect("pid variant"),
+        );
+        map
+    }
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_retry_after_unreachable_lazy_bus_still_exports_meta1() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("retry-bus.sock");
+    let addr = format!("unix:path={}", sock.display());
+    let ex = ouro_test::exec();
+
+    let mut cfg = IpcConfig::default();
+    cfg.set_connect_timeout_ms(200);
+    cfg.set_reconnect_backoff_ms(vec![]);
+    let svc_bus = Bus::lazy(ex, BusKind::Address(addr.clone()), &cfg);
+
+    let first_err = svc_bus
+        .serve(
+            "/tech/moins/Test/Retry",
+            ExtraIface,
+            Version::new(1, 0, &[]),
+        )
+        .expect_err("serve must fail when lazy bus is unreachable");
+    assert!(matches!(first_err, IpcError::Unavailable { .. }));
+
+    let child = std::process::Command::new("dbus-daemon")
+        .args(["--session", "--nofork", &format!("--address={addr}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn dbus-daemon");
+    let _daemon = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !sock.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "dbus-daemon socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _served = svc_bus
+        .serve(
+            "/tech/moins/Test/Retry",
+            ExtraIface,
+            Version::new(2, 0, &["retry"]),
+        )
+        .expect("retry serve must succeed");
+    let _name = svc_bus
+        .own_name("tech.moins.Test.RetryHost", NameMode::Unique)
+        .expect("own name");
+
+    let cli_bus = Bus::connect(ex, BusKind::Address(addr), &cfg).expect("cli bus");
+    let meta_target = Target {
+        dest: "tech.moins.Test.RetryHost",
+        path: "/tech/moins/Test/Retry",
+        iface: META1_IFACE,
+        what: "meta",
+    };
+    let versions: MetaVersions = cli_bus
+        .get_prop(&meta_target, "Versions")
+        .expect("Meta1.Versions must be exported after failed first serve");
+    assert_eq!(
+        versions.get("tech.moins.Test.Extra2"),
+        Some(&(2, 0, vec!["retry".to_owned()]))
+    );
+    assert_eq!(versions.get(META1_IFACE), Some(&(1, 0, Vec::new())));
+}
+
+#[test]
+fn serve_duplicate_iface_and_meta1_rejected_without_altering_live_served() {
+    let tbus = TestBus::session_like().expect("test bus");
+    let ex = ouro_test::exec();
+    let cfg = IpcConfig::default();
+    let svc_bus = Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("svc bus");
+    let cli_bus = Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("cli bus");
+    let _name = svc_bus
+        .own_name("tech.moins.Test.DupHost", NameMode::Unique)
+        .expect("own name");
+
+    // Direct Meta1 export must be rejected.
+    let meta_err = svc_bus
+        .serve("/tech/moins/Test/Dup", FakeMeta1, Version::new(1, 0, &[]))
+        .expect_err("direct Meta1 serve must be rejected");
+    assert!(matches!(meta_err, IpcError::InvalidTarget { .. }));
+
+    let served_live = svc_bus
+        .serve(
+            "/tech/moins/Test/Dup",
+            ExtraIface,
+            Version::new(2, 1, &["orig"]),
+        )
+        .expect("initial serve");
+
+    // Duplicate (path, iface) must error and must NOT alter Meta1.Versions or tear down live Served.
+    let dup_err = svc_bus
+        .serve(
+            "/tech/moins/Test/Dup",
+            ExtraIface,
+            Version::new(2, 9, &["mutated"]),
+        )
+        .expect_err("duplicate serve must error");
+    assert!(matches!(dup_err, IpcError::InvalidTarget { .. }));
+
+    let meta_target = Target {
+        dest: "tech.moins.Test.DupHost",
+        path: "/tech/moins/Test/Dup",
+        iface: META1_IFACE,
+        what: "meta",
+    };
+    let versions: MetaVersions = cli_bus
+        .get_prop(&meta_target, "Versions")
+        .expect("Meta1.Versions after duplicate error");
+    assert_eq!(
+        versions.get("tech.moins.Test.Extra2"),
+        Some(&(2, 1, vec!["orig".to_owned()]))
+    );
+
+    let extra_target = Target {
+        dest: "tech.moins.Test.DupHost",
+        path: "/tech/moins/Test/Dup",
+        iface: "tech.moins.Test.Extra2",
+        what: "extra",
+    };
+    let pong: String = cli_bus
+        .call(&extra_target, "Ping", &(), CallOpts::DEFAULT)
+        .expect("live ExtraIface must still respond");
+    assert_eq!(pong, "pong");
+
+    drop(served_live);
+}
+
+#[test]
+fn serve_after_reconnect_exports_meta1_and_old_served_drop_keeps_new_intact() {
+    let tbus = TestBus::session_like().expect("test bus");
+    let ex = ouro_test::exec();
+    let mut cfg = IpcConfig::default();
+    cfg.set_reconnect_backoff_ms(vec![30, 60]);
+
+    let svc_bus = Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("svc bus");
+    let cli_bus = Bus::connect(ex, BusKind::Address(tbus.address.clone()), &cfg).expect("cli bus");
+
+    let served_old = svc_bus
+        .serve(
+            "/tech/moins/Test/Reconn",
+            ExtraIface,
+            Version::new(2, 0, &["old"]),
+        )
+        .expect("old serve");
+
+    let old_unique = svc_bus.unique_name().expect("old unique name");
+    tbus.drop_connection(&old_unique).expect("drop connection");
+    std::thread::sleep(Duration::from_millis(40));
+
+    let served_new = svc_bus
+        .serve(
+            "/tech/moins/Test/Reconn",
+            ExtraIface,
+            Version::new(2, 1, &["new"]),
+        )
+        .expect("new serve after reconnect");
+    let _name_new = svc_bus
+        .own_name("tech.moins.Test.ReconnHost", NameMode::Unique)
+        .expect("own name on reconnected bus");
+
+    // Dropping the pre-reconnect Served must NOT touch the new connection's Meta1!
+    drop(served_old);
+
+    let meta_target = Target {
+        dest: "tech.moins.Test.ReconnHost",
+        path: "/tech/moins/Test/Reconn",
+        iface: META1_IFACE,
+        what: "meta",
+    };
+    let versions: MetaVersions = cli_bus
+        .get_prop(&meta_target, "Versions")
+        .expect("new connection Meta1.Versions must remain intact after old Served drop");
+    assert_eq!(
+        versions.get("tech.moins.Test.Extra2"),
+        Some(&(2, 1, vec!["new".to_owned()]))
+    );
+    assert_eq!(versions.get(META1_IFACE), Some(&(1, 0, Vec::new())));
+
+    drop(served_new);
+}
+
+#[test]
+fn caller_rejects_p2p_peer_forging_get_connection_credentials() {
+    let ex = ouro_test::exec();
+    let (conn_a, conn_b) = ouro_test::dbus::p2p_pair(ex).expect("p2p pair");
+
+    let conn_b_setup = conn_b.clone();
+    ex.run(
+        async move {
+            conn_b_setup
+                .object_server()
+                .at("/org/freedesktop/DBus", ForgedDbusDaemon)
+                .await
+                .expect("serve forged DBus daemon on p2p peer");
+        },
+        Duration::from_secs(2),
+    )
+    .expect("setup forged daemon");
+
+    let msg = zbus::message::Message::method_call("/test", "Ping")
+        .interface("tech.moins.Test.Dummy1")
+        .sender(":1.99")
+        .build(&())
+        .expect("build msg");
+    let hdr = msg.header();
+
+    let sync_err = caller(&conn_a, &hdr).expect_err("p2p forged credentials must be denied (sync)");
+    assert!(
+        matches!(sync_err, IpcError::Denied { .. }),
+        "expected Denied for p2p forged sync caller(), got {sync_err:?}"
+    );
+
+    let conn_a_clone = conn_a.clone();
+    let async_err = ex
+        .run(
+            async move { caller_async(&conn_a_clone, &msg.header()).await },
+            Duration::from_secs(2),
+        )
+        .expect("run async caller")
+        .expect_err("p2p forged credentials must be denied (async)");
+    assert!(
+        matches!(async_err, IpcError::Denied { .. }),
+        "expected Denied for p2p forged caller_async(), got {async_err:?}"
+    );
+
+    drop(conn_b);
+}

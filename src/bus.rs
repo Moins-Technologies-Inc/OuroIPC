@@ -141,6 +141,7 @@ impl Bus {
                 kind,
                 cfg: cfg.clone(),
                 conn: Mutex::new(None),
+                conn_gen: AtomicU64::new(0),
                 unique_name: RwLock::new(None),
                 unsupported_warned: AtomicBool::new(false),
                 owner_cache: RwLock::new(HashMap::new()),
@@ -642,7 +643,7 @@ impl Bus {
         Fut: Future<Output = zbus::Result<R>> + Send + 'static,
         R: Send + 'static,
     {
-        check_r19_with(opts, "ipc")?;
+        check_r19_with("ipc")?;
         check_reentrancy("ipc")?;
         let bus_label = self.inner.kind.label();
         let call_timeout = opts.resolve_timeout(&self.inner.cfg);

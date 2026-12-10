@@ -40,6 +40,17 @@ impl MockPrivilegedHelper {
         self.interactive_hits.fetch_add(1, Ordering::SeqCst);
         "ok".to_owned()
     }
+
+    #[zbus(property)]
+    fn status(&self) -> String {
+        self.query_hits.fetch_add(1, Ordering::SeqCst);
+        "ready".to_owned()
+    }
+
+    #[zbus(property)]
+    fn set_status(&self, _val: String) {
+        self.apply_hits.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[test]
@@ -94,6 +105,9 @@ fn r19_full_acceptance_17_suite() {
 
     let handler_bus = primary_bus.clone();
     let handler_exec = ex.clone();
+    let helper_unique = helper_bus
+        .unique_name()
+        .expect("helper bus must have unique name");
     let _primary = single_instance(
         &primary_bus,
         "Slice3R19App",
@@ -236,6 +250,74 @@ fn r19_full_acceptance_17_suite() {
                         stderr: String::new(),
                     }
                 }
+                "with_bypass" => {
+                    assert_eq!(current_origin(), Origin::Forwarded);
+                    let r_with = handler_bus.with(CallOpts::DEFAULT, |conn| async move {
+                        let msg = conn
+                            .call_method(
+                                Some(r19::PRIVILEGED_DEST),
+                                "/tech/moins/Ouro/Privileged",
+                                Some("tech.moins.Ouro.Privileged1"),
+                                "Apply",
+                                &("bypass",),
+                            )
+                            .await?;
+                        msg.body().deserialize::<String>()
+                    });
+                    assert!(
+                        matches!(r_with, Err(IpcError::ForwardedPrivileged { .. })),
+                        "Bus::with must be refused unconditionally under Origin::Forwarded, got {r_with:?}"
+                    );
+                    CommandReply {
+                        exit: 0,
+                        stdout: "with-refused".into(),
+                        stderr: String::new(),
+                    }
+                }
+                "unique_dest" => {
+                    assert_eq!(current_origin(), Origin::Forwarded);
+                    let unique_target = Target {
+                        dest: helper_unique.as_str(),
+                        path: "/tech/moins/Ouro/Privileged",
+                        iface: "tech.moins.Ouro.Privileged1",
+                        what: "privileged",
+                    };
+                    let r_call = handler_bus.call::<(&str,), String>(
+                        &unique_target,
+                        "Apply",
+                        &("via-unique",),
+                        CallOpts::DEFAULT,
+                    );
+                    let r_get = handler_bus.get_prop::<String>(&unique_target, "Status");
+                    let r_all = handler_bus.get_all(&unique_target);
+                    let r_set = handler_bus.set_prop(
+                        &unique_target,
+                        "Status",
+                        "pwned",
+                        CallOpts::DEFAULT,
+                    );
+                    assert!(
+                        matches!(r_call, Err(IpcError::ForwardedPrivileged { .. })),
+                        "unique-name call must be refused, got {r_call:?}"
+                    );
+                    assert!(
+                        matches!(r_get, Err(IpcError::ForwardedPrivileged { .. })),
+                        "unique-name get_prop must be refused, got {r_get:?}"
+                    );
+                    assert!(
+                        matches!(r_all, Err(IpcError::ForwardedPrivileged { .. })),
+                        "unique-name get_all must be refused, got {r_all:?}"
+                    );
+                    assert!(
+                        matches!(r_set, Err(IpcError::ForwardedPrivileged { .. })),
+                        "unique-name set_prop must be refused, got {r_set:?}"
+                    );
+                    CommandReply {
+                        exit: 0,
+                        stdout: "unique-refused".into(),
+                        stderr: String::new(),
+                    }
+                }
                 "panic" => {
                     panic!("intentional handler panic to verify origin drop guard");
                 }
@@ -344,6 +426,43 @@ fn r19_full_acceptance_17_suite() {
             ..
         } if stdout == "async-spawn-ok"
     ));
+
+    // Step 6b: Bus::with is unconditionally refused under Origin::Forwarded (T2-F1/T1-F5).
+    let res_with = single_instance(
+        &cli_bus,
+        "Slice3R19App",
+        &[OsString::from("r19"), OsString::from("with_bypass")],
+        |_| unreachable!(),
+    )
+    .expect("with_bypass forward");
+    assert!(matches!(
+        res_with,
+        Instance::Forwarded {
+            exit: 0,
+            ref stdout,
+            ..
+        } if stdout == "with-refused"
+    ));
+    assert_eq!(apply_hits.load(Ordering::SeqCst), 1);
+
+    // Step 6c: Unique-name destination (:1.N) is refused across call/get_prop/get_all/set_prop (T2-F2).
+    let res_unique = single_instance(
+        &cli_bus,
+        "Slice3R19App",
+        &[OsString::from("r19"), OsString::from("unique_dest")],
+        |_| unreachable!(),
+    )
+    .expect("unique_dest forward");
+    assert!(matches!(
+        res_unique,
+        Instance::Forwarded {
+            exit: 0,
+            ref stdout,
+            ..
+        } if stdout == "unique-refused"
+    ));
+    assert_eq!(apply_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(query_hits.load(Ordering::SeqCst), 1);
 
     // Step 7: Panic inside forwarded handler resets thread-local origin to Local.
     let panic_res = single_instance(

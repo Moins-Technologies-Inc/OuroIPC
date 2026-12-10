@@ -9,8 +9,9 @@
 //!   list via [`register`] containing that member.
 //! - Acting members (`Apply`, `CancelJob`) are **always** hard-denied at call time and rejected
 //!   from registration with [`IpcError::R19Conflict`] (F30).
-//! - Any call with [`CallOpts::interactive`] (`ALLOW_INTERACTIVE_AUTH`) and any
-//!   [`crate::Bus::start_service`] call is refused with [`IpcError::ForwardedPrivileged`].
+//! - Any call with [`CallOpts::interactive`] (`ALLOW_INTERACTIVE_AUTH`), any unique-name
+//!   destination (`:1.N`), any [`crate::Bus::with`] call, and any [`crate::Bus::start_service`]
+//!   call is refused with [`IpcError::ForwardedPrivileged`].
 //! - R19 is checked **before** R10 (`ouro_runtime::on_async_worker()`), so even a marked handler
 //!   entering `Exec::block_on_local` receives [`IpcError::ForwardedPrivileged`] (R3-m1, R75-1).
 
@@ -174,6 +175,18 @@ pub(crate) fn check_r19_call(
         return Err(IpcError::ForwardedPrivileged { what });
     }
 
+    if dest.starts_with(':') {
+        tracing::error!(
+            target: "ouro_ipc",
+            what,
+            dest,
+            member,
+            ?origin,
+            "R19 refused unique-name destination under non-local origin"
+        );
+        return Err(IpcError::ForwardedPrivileged { what });
+    }
+
     let is_privileged_dest = dest == PRIVILEGED_DEST;
     let reg_guard = registry()
         .read()
@@ -212,15 +225,15 @@ pub(crate) fn check_r19_call(
     }
 }
 
-/// Enforce R19 on `Bus::with` (refuses `CallOpts::interactive()` under non-local origin).
-pub(crate) fn check_r19_with(opts: CallOpts, what: &'static str) -> Result<(), IpcError> {
+/// Enforce R19 on `Bus::with` (unconditionally refused under non-local origin).
+pub(crate) fn check_r19_with(what: &'static str) -> Result<(), IpcError> {
     let origin = current_origin();
-    if origin != Origin::Local && opts.interactive_auth {
+    if origin != Origin::Local {
         tracing::error!(
             target: "ouro_ipc",
             what,
             ?origin,
-            "R19 refused interactive-auth Bus::with under non-local origin"
+            "R19 refused Bus::with under non-local origin"
         );
         return Err(IpcError::ForwardedPrivileged { what });
     }
@@ -366,5 +379,33 @@ mod tests {
             check_r19_call(dest, "Apply", CallOpts::DEFAULT, "t", false),
             Err(IpcError::ForwardedPrivileged { .. })
         ));
+    }
+
+    #[test]
+    fn r19_call_time_hard_deny_blocks_apply_and_cancel_even_if_present_in_registry() {
+        let dest = "tech.moins.Test.DirectHardDeny";
+        {
+            let mut guard = registry()
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut set = BTreeSet::new();
+            set.insert("Apply");
+            set.insert("CancelJob");
+            set.insert("Query");
+            guard.insert(dest, set);
+        }
+
+        for origin in [Origin::Forwarded, Origin::Module] {
+            let _g = enter_origin(origin);
+            assert!(check_r19_call(dest, "Query", CallOpts::DEFAULT, "t", false).is_ok());
+            assert!(matches!(
+                check_r19_call(dest, "Apply", CallOpts::DEFAULT, "t", false),
+                Err(IpcError::ForwardedPrivileged { .. })
+            ));
+            assert!(matches!(
+                check_r19_call(dest, "CancelJob", CallOpts::DEFAULT, "t", false),
+                Err(IpcError::ForwardedPrivileged { .. })
+            ));
+        }
     }
 }

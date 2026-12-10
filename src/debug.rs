@@ -10,7 +10,7 @@ use ouro_runtime::error::Trace;
 use tracing::Instrument;
 use zbus::interface;
 
-use crate::caller::caller_async;
+use crate::caller::{Caller, caller_async};
 use crate::conn::BusInner;
 use crate::serve::serve_impl;
 use crate::{BusKind, IpcError, Served, Version};
@@ -181,7 +181,7 @@ impl Debug1 {
         conn: &zbus::Connection,
         hdr: &zbus::message::Header<'_>,
         member: &'static str,
-    ) -> zbus::fdo::Result<()> {
+    ) -> zbus::fdo::Result<Caller> {
         let peer = caller_async(conn, hdr).await.map_err(|err| {
             tracing::warn!(
                 target: "ouro_ipc",
@@ -205,7 +205,7 @@ impl Debug1 {
                 "Debug1 requires same UID".to_owned(),
             ));
         }
-        Ok(())
+        Ok(peer)
     }
 }
 
@@ -218,7 +218,8 @@ impl Debug1 {
         filter: &str,
     ) -> zbus::fdo::Result<()> {
         let span = ouro_runtime::perf_span!("ipc.serve.method", member = "SetLogFilter");
-        self.check_same_uid(conn, &hdr, "SetLogFilter")
+        let peer = self
+            .check_same_uid(conn, &hdr, "SetLogFilter")
             .instrument(span.clone())
             .await?;
 
@@ -226,11 +227,29 @@ impl Debug1 {
             let cap = usize::try_from(self.max_arg_bytes).unwrap_or(65_536);
             let trimmed = filter.trim();
             if trimmed.is_empty() || filter.len() > cap {
+                tracing::warn!(
+                    target: "ouro_ipc",
+                    iface = DEBUG1_IFACE,
+                    member = "SetLogFilter",
+                    sender = %peer.unique_name,
+                    uid = peer.uid,
+                    "Debug1 rejected empty or oversized log filter"
+                );
                 return Err(zbus::fdo::Error::InvalidArgs(
                     "invalid or oversized log filter".to_owned(),
                 ));
             }
-            (self.hooks.set_log_filter)(trimmed).map_err(zbus::fdo::Error::InvalidArgs)
+            (self.hooks.set_log_filter)(trimmed).map_err(|msg| {
+                tracing::warn!(
+                    target: "ouro_ipc",
+                    iface = DEBUG1_IFACE,
+                    member = "SetLogFilter",
+                    sender = %peer.unique_name,
+                    uid = peer.uid,
+                    "Debug1 rejected invalid log filter directive"
+                );
+                zbus::fdo::Error::InvalidArgs(msg)
+            })
         })
     }
 
@@ -240,7 +259,8 @@ impl Debug1 {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<Vec<(String, u64, u64, u64)>> {
         let span = ouro_runtime::perf_span!("ipc.serve.method", member = "Timing");
-        self.check_same_uid(conn, &hdr, "Timing")
+        let _peer = self
+            .check_same_uid(conn, &hdr, "Timing")
             .instrument(span.clone())
             .await?;
         Ok(span.in_scope(|| {
@@ -252,8 +272,28 @@ impl Debug1 {
     }
 
     #[zbus(property)]
-    fn log_filter(&self) -> String {
-        (self.hooks.log_filter)()
+    async fn log_filter(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: Option<zbus::message::Header<'_>>,
+    ) -> zbus::fdo::Result<String> {
+        let span = ouro_runtime::perf_span!("ipc.serve.method", member = "LogFilter");
+        let Some(hdr) = hdr else {
+            tracing::warn!(
+                target: "ouro_ipc",
+                iface = DEBUG1_IFACE,
+                member = "LogFilter",
+                "Debug1 denied LogFilter property read: missing message header"
+            );
+            return Err(zbus::fdo::Error::AccessDenied(
+                "caller credentials unavailable".to_owned(),
+            ));
+        };
+        let _peer = self
+            .check_same_uid(conn, &hdr, "LogFilter")
+            .instrument(span.clone())
+            .await?;
+        Ok(span.in_scope(|| (self.hooks.log_filter)()))
     }
 }
 

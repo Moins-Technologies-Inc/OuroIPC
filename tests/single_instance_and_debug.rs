@@ -291,6 +291,13 @@ fn debug1_same_uid_enforcement_and_timing_and_log_filter() {
         .get_prop(&target, "LogFilter")
         .expect("updated LogFilter");
     assert_eq!(updated, "ouro_ipc=debug");
+    let all_ok = cli_bus
+        .get_all(&target)
+        .expect("same uid Debug1 GetAll must succeed");
+    assert!(
+        all_ok.contains_key("LogFilter"),
+        "same uid Debug1 GetAll must include LogFilter: {all_ok:?}"
+    );
 
     // Empty filter rejected as InvalidArgs.
     let bad_err = cli_bus
@@ -341,4 +348,210 @@ fn debug1_same_uid_enforcement_and_timing_and_log_filter() {
         .call::<(), Vec<(String, u64, u64, u64)>>(&denied_target, "Timing", &(), CallOpts::DEFAULT)
         .expect_err("foreign uid Timing must be denied");
     assert!(matches!(timing_err, IpcError::Denied { .. }));
+
+    // Foreign UID must also be denied on LogFilter property and GetAll (T1-F2/T2-F6).
+    let prop_err = cli_bus
+        .get_prop::<String>(&denied_target, "LogFilter")
+        .expect_err("foreign uid LogFilter must be denied");
+    assert!(
+        matches!(prop_err, IpcError::Denied { .. }),
+        "expected Denied for foreign uid LogFilter, got {prop_err:?}"
+    );
+
+    let all_res = cli_bus.get_all(&denied_target);
+    match all_res {
+        Err(IpcError::Denied { .. }) => {}
+        Ok(props) => assert!(
+            !props.contains_key("LogFilter"),
+            "foreign uid GetAll on Debug1 must not expose LogFilter: {props:?}"
+        ),
+        other => panic!("unexpected foreign uid Debug1 GetAll result: {other:?}"),
+    }
+
+    // P2P (no bus credentials): LogFilter Get must fail closed with Denied, and GetAll must not expose LogFilter.
+    let (p2p_srv, p2p_cli) = ouro_test::dbus::p2p_pair(ex).expect("p2p pair");
+    let (p2p_get_err, p2p_all_res) = ex
+        .run(
+            async move {
+                p2p_srv
+                    .object_server()
+                    .at(
+                        DEBUG1_PATH,
+                        Debug1::new(DebugHooks::in_memory("info"), 65_536),
+                    )
+                    .await
+                    .expect("serve Debug1 on p2p");
+                let get_res = p2p_cli
+                    .call_method(
+                        None::<&str>,
+                        DEBUG1_PATH,
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &(DEBUG1_IFACE, "LogFilter"),
+                    )
+                    .await
+                    .map(|_| ());
+                let all_res = p2p_cli
+                    .call_method(
+                        None::<&str>,
+                        DEBUG1_PATH,
+                        Some("org.freedesktop.DBus.Properties"),
+                        "GetAll",
+                        &(DEBUG1_IFACE,),
+                    )
+                    .await
+                    .and_then(|msg| msg.body().deserialize::<HashMap<String, OwnedVariant>>());
+                drop(p2p_srv);
+                (get_res, all_res)
+            },
+            Duration::from_secs(3),
+        )
+        .expect("run p2p debug props");
+    let mapped_get = ouro_ipc::map_zbus_error(
+        &p2p_get_err.expect_err("p2p LogFilter Get must be denied"),
+        "debug",
+        ouro_ipc::BusLabel::Address,
+        Some(DEBUG1_IFACE),
+    );
+    assert!(
+        matches!(mapped_get, IpcError::Denied { .. }),
+        "expected Denied for p2p LogFilter Get, got {mapped_get:?}"
+    );
+    match p2p_all_res {
+        Ok(props) => assert!(
+            !props.contains_key("LogFilter"),
+            "p2p Debug1 GetAll must not expose LogFilter: {props:?}"
+        ),
+        Err(err) => {
+            let mapped_all = ouro_ipc::map_zbus_error(
+                &err,
+                "debug",
+                ouro_ipc::BusLabel::Address,
+                Some(DEBUG1_IFACE),
+            );
+            assert!(
+                matches!(mapped_all, IpcError::Denied { .. }),
+                "expected Denied for p2p Debug1 GetAll, got {mapped_all:?}"
+            );
+        }
+    }
+
+    // Bus::serve must NOT bypass Debug1 guards (System bus, debug_interface=false, wrong path).
+    let sys_serve_err = sys_bus
+        .serve(
+            DEBUG1_PATH,
+            Debug1::new(DebugHooks::in_memory("info"), *cfg.max_arg_bytes()),
+            ouro_ipc::Version::new(1, 0, &[]),
+        )
+        .expect_err("Bus::serve(Debug1) must be denied on System bus");
+    assert!(matches!(sys_serve_err, IpcError::Denied { .. }));
+
+    let mut disabled_cfg = IpcConfig::default();
+    disabled_cfg.set_debug_interface(false);
+    let disabled_bus = Bus::connect(ex, BusKind::Address(tbus.address.clone()), &disabled_cfg)
+        .expect("disabled bus");
+    let disabled_err = disabled_bus
+        .serve(
+            DEBUG1_PATH,
+            Debug1::new(DebugHooks::in_memory("info"), *disabled_cfg.max_arg_bytes()),
+            ouro_ipc::Version::new(1, 0, &[]),
+        )
+        .expect_err("Bus::serve(Debug1) must be denied when debug_interface=false");
+    assert!(matches!(disabled_err, IpcError::Denied { .. }));
+
+    let wrong_path_err = svc_bus
+        .serve(
+            "/tech/moins/Ouro/NotDebug",
+            Debug1::new(DebugHooks::in_memory("info"), *cfg.max_arg_bytes()),
+            ouro_ipc::Version::new(1, 0, &[]),
+        )
+        .expect_err("Bus::serve(Debug1) at wrong path must be denied");
+    assert!(matches!(wrong_path_err, IpcError::Denied { .. }));
+}
+
+#[test]
+fn decode_command_line_bounds_and_env_allowlist() {
+    // Oversized cwd rejected (kills M15).
+    let cwd_err = decode_command_line(
+        vec![b"app".to_vec()],
+        vec![b'a'; 1_025],
+        HashMap::new(),
+        1_024,
+    )
+    .expect_err("oversized cwd must be rejected");
+    assert!(matches!(
+        cwd_err,
+        IpcError::InvalidTarget { field: "cwd", .. }
+    ));
+
+    // Oversized options key rejected before pushing to unknown_keys (T1-F3/T2-F5).
+    let mut big_key_opts = HashMap::new();
+    big_key_opts.insert(
+        "k".repeat(1_025),
+        zbus::Variant::from("v").try_into_owned().expect("val"),
+    );
+    let key_err = decode_command_line(vec![b"app".to_vec()], b"/tmp".to_vec(), big_key_opts, 1_024)
+        .expect_err("oversized option key must be rejected");
+    assert!(matches!(
+        key_err,
+        IpcError::InvalidTarget {
+            field: "options",
+            ..
+        }
+    ));
+
+    // Cumulative argv bytes exceeding cap rejected even when each element <= cap.
+    let many_bytes_argv: Vec<Vec<u8>> = (0..20).map(|_| vec![b'a'; 100]).collect();
+    let total_err = decode_command_line(many_bytes_argv, b"/tmp".to_vec(), HashMap::new(), 1_024)
+        .expect_err("cumulative argv bytes > cap must be rejected");
+    assert!(matches!(
+        total_err,
+        IpcError::InvalidTarget { field: "argv", .. }
+    ));
+
+    // Many empty argv elements exceeding cap rejected.
+    let many_elems_argv: Vec<Vec<u8>> = (0..1_025).map(|_| Vec::new()).collect();
+    let count_err = decode_command_line(many_elems_argv, b"/tmp".to_vec(), HashMap::new(), 1_024)
+        .expect_err("argv element count > cap must be rejected");
+    assert!(matches!(
+        count_err,
+        IpcError::InvalidTarget { field: "argv", .. }
+    ));
+
+    // Non-allowlisted env vars dropped while allowlisted ones kept (kills M9).
+    let mut env_map = HashMap::new();
+    env_map.insert("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned());
+    env_map.insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
+    env_map.insert("SECRET_TOKEN".to_owned(), "s3cr3t".to_owned());
+    let mut env_opts = HashMap::new();
+    env_opts.insert(
+        "env".to_owned(),
+        zbus::Variant::from(env_map).try_into_owned().expect("env"),
+    );
+    let decoded = decode_command_line(vec![b"app".to_vec()], b"/tmp".to_vec(), env_opts, 1_024)
+        .expect("valid env options must decode");
+    assert_eq!(
+        decoded.env.get("WAYLAND_DISPLAY").map(String::as_str),
+        Some("wayland-0")
+    );
+    assert!(!decoded.env.contains_key("LD_PRELOAD"));
+    assert!(!decoded.env.contains_key("SECRET_TOKEN"));
+
+    // Oversized env key rejected.
+    let mut big_env_map = HashMap::new();
+    big_env_map.insert("E".repeat(1_025), "v".to_owned());
+    let mut big_env_opts = HashMap::new();
+    big_env_opts.insert(
+        "env".to_owned(),
+        zbus::Variant::from(big_env_map)
+            .try_into_owned()
+            .expect("big env"),
+    );
+    let env_key_err =
+        decode_command_line(vec![b"app".to_vec()], b"/tmp".to_vec(), big_env_opts, 1_024)
+            .expect_err("oversized env key must be rejected");
+    assert!(matches!(
+        env_key_err,
+        IpcError::InvalidTarget { field: "env", .. }
+    ));
 }

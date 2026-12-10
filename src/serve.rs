@@ -12,9 +12,10 @@ use zbus::interface;
 use zbus::names::InterfaceName;
 use zbus::object_server::Interface;
 
-use crate::conn::{BusInner, check_reentrancy, get_or_connect};
+use crate::conn::{BusInner, check_reentrancy, get_or_connect_with_id};
+use crate::debug::{DEBUG1_IFACE, DEBUG1_PATH};
 use crate::error::{map_run_error, map_zbus_error};
-use crate::{CallOpts, IpcError};
+use crate::{BusKind, CallOpts, IpcError};
 
 /// D-Bus interface name for the automatic metadata interface exported on every served path.
 pub const META1_IFACE: &str = "tech.moins.Ouro.Meta1";
@@ -216,6 +217,7 @@ pub struct Served {
     path: String,
     iface_name: InterfaceName<'static>,
     busy: BusyHandle,
+    conn_id: u64,
     conn: zbus::Connection,
     inner: Arc<BusInner>,
 }
@@ -264,13 +266,14 @@ impl Served {
 
 impl Drop for Served {
     fn drop(&mut self) {
+        let key = (self.conn_id, self.path.clone());
         let remove_meta = {
             let mut map_guard = self
                 .inner
                 .meta_paths
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(versions) = map_guard.get(&self.path) {
+            if let Some(versions) = map_guard.get(&key) {
                 let mut v = versions
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -278,7 +281,7 @@ impl Drop for Served {
                 let only_meta_left = v.len() <= 1 && v.contains_key(META1_IFACE);
                 if only_meta_left {
                     drop(v);
-                    map_guard.remove(&self.path);
+                    map_guard.remove(&key);
                     true
                 } else {
                     false
@@ -346,9 +349,28 @@ pub(crate) fn serve_impl<I: Interface>(
             trace: Trace::capture(),
         });
     }
-    check_reentrancy("serve")?;
 
     let iface_name = I::name();
+    if iface_name.as_str() == META1_IFACE {
+        return Err(IpcError::InvalidTarget {
+            what: "serve",
+            field: "iface",
+            trace: Trace::capture(),
+        });
+    }
+    if iface_name.as_str() == DEBUG1_IFACE
+        && (matches!(inner.kind, BusKind::System)
+            || !*inner.cfg.debug_interface()
+            || path != DEBUG1_PATH)
+    {
+        return Err(IpcError::Denied {
+            what: "debug",
+            trace: Trace::capture(),
+        });
+    }
+
+    check_reentrancy("serve")?;
+
     let iface_str = iface_name.as_str().to_owned();
     let path_owned = path.to_owned();
     let bus_label = inner.kind.label();
@@ -356,68 +378,145 @@ pub(crate) fn serve_impl<I: Interface>(
     let outer_deadline = call_timeout.saturating_add(inner.connect_budget());
     let inner_clone = Arc::clone(inner);
     let features: Vec<String> = version.features.iter().map(|s| (*s).to_owned()).collect();
-
-    let (versions_map, need_meta_export) = {
-        let mut guard = inner
-            .meta_paths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(path) {
-            (Arc::clone(existing), false)
-        } else {
-            let mut initial = BTreeMap::new();
-            initial.insert(META1_IFACE.to_owned(), (1u16, 0u16, Vec::new()));
-            let arc = Arc::new(RwLock::new(initial));
-            guard.insert(path_owned.clone(), Arc::clone(&arc));
-            (arc, true)
-        }
-    };
+    let major = version.major;
+    let minor = version.minor;
 
     let path_for_task = path_owned.clone();
-    let versions_for_task = Arc::clone(&versions_map);
-    let conn = inner
+    let (conn_id, conn) = inner
         .exec
         .run(
             async move {
-                let conn = get_or_connect(&inner_clone, "serve", true).await?;
+                let (conn_id, conn) = get_or_connect_with_id(&inner_clone, "serve", true).await?;
+                let key = (conn_id, path_for_task.clone());
+                let (versions_map, need_meta_export) = {
+                    let mut guard = inner_clone
+                        .meta_paths
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(existing) = guard.get(&key) {
+                        (Arc::clone(existing), false)
+                    } else {
+                        let mut initial = BTreeMap::new();
+                        initial.insert(META1_IFACE.to_owned(), (1u16, 0u16, Vec::new()));
+                        let arc = Arc::new(RwLock::new(initial));
+                        guard.insert(key.clone(), Arc::clone(&arc));
+                        (arc, true)
+                    }
+                };
+
                 let server = conn.object_server();
+                let mut meta_exported_here = false;
                 if need_meta_export {
                     let meta = Meta1 {
-                        versions: Arc::clone(&versions_for_task),
+                        versions: Arc::clone(&versions_map),
                     };
-                    if let Err(err) = server.at(path_for_task.as_str(), meta).await {
-                        return Err(map_zbus_error(&err, "serve", bus_label, Some(META1_IFACE)));
+                    match server.at(path_for_task.as_str(), meta).await {
+                        Ok(rejected) => {
+                            meta_exported_here = rejected.is_none();
+                        }
+                        Err(err) => {
+                            let mut guard = inner_clone
+                                .meta_paths
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard
+                                .get(&key)
+                                .is_some_and(|e| Arc::ptr_eq(e, &versions_map))
+                            {
+                                guard.remove(&key);
+                            }
+                            return Err(map_zbus_error(
+                                &err,
+                                "serve",
+                                bus_label,
+                                Some(META1_IFACE),
+                            ));
+                        }
                     }
                 }
-                if let Err(err) = server.at(path_for_task.as_str(), iface).await {
-                    return Err(map_zbus_error(
-                        &err,
-                        "serve",
-                        bus_label,
-                        Some(iface_str.as_str()),
-                    ));
+
+                match server.at(path_for_task.as_str(), iface).await {
+                    Ok(None) => {
+                        let mut v = versions_map
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        v.insert(iface_str, (major, minor, features));
+                        Ok((conn_id, conn))
+                    }
+                    Ok(Some(_duplicate)) => {
+                        rollback_meta(
+                            &inner_clone,
+                            server,
+                            &key,
+                            &versions_map,
+                            meta_exported_here,
+                        )
+                        .await;
+                        Err(IpcError::InvalidTarget {
+                            what: "serve",
+                            field: "iface",
+                            trace: Trace::capture(),
+                        })
+                    }
+                    Err(err) => {
+                        rollback_meta(
+                            &inner_clone,
+                            server,
+                            &key,
+                            &versions_map,
+                            meta_exported_here,
+                        )
+                        .await;
+                        Err(map_zbus_error(
+                            &err,
+                            "serve",
+                            bus_label,
+                            Some(iface_str.as_str()),
+                        ))
+                    }
                 }
-                Ok(conn)
             },
             outer_deadline,
         )
         .map_err(|e| map_run_error(e, "serve"))??;
 
-    {
-        let mut v = versions_map
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        v.insert(
-            iface_name.as_str().to_owned(),
-            (version.major, version.minor, features),
-        );
-    }
-
     Ok(Served {
         path: path_owned,
         iface_name,
         busy: BusyHandle::new(),
+        conn_id,
         conn,
         inner: Arc::clone(inner),
     })
+}
+
+async fn rollback_meta(
+    inner: &BusInner,
+    server: &zbus::ObjectServer,
+    key: &(u64, String),
+    versions_map: &PathVersionsMap,
+    meta_exported_here: bool,
+) {
+    if !meta_exported_here {
+        return;
+    }
+    if let Ok(meta_iface) = InterfaceName::try_from(META1_IFACE)
+        && let Err(err) = server
+            .remove_named(key.1.as_str(), meta_iface.to_owned())
+            .await
+    {
+        tracing::debug!(
+            target: "ouro_ipc",
+            path = %key.1,
+            error = %err,
+            "Meta1 rollback removal did not complete"
+        );
+    }
+    let mut guard = inner
+        .meta_paths
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.get(key).is_some_and(|e| Arc::ptr_eq(e, versions_map)) {
+        guard.remove(key);
+    }
 }

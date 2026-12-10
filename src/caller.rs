@@ -43,20 +43,17 @@ pub struct Caller {
     pub pidfd: Option<OwnedFd>,
 }
 
-/// Resolve the calling peer's credentials asynchronously inside an `#[zbus::interface]` method.
-///
-/// Fails closed if `hdr` has no sender, if `GetConnectionCredentials` errors, or if `UnixUserID`
-/// is absent from the returned credentials dictionary.
-///
-/// ```no_run
-/// use ouro_ipc::caller_async;
-///
-/// async fn check(conn: &zbus::Connection, hdr: &zbus::message::Header<'_>) -> Result<u32, ouro_ipc::IpcError> {
-///     let peer = caller_async(conn, hdr).await?;
-///     Ok(peer.uid)
-/// }
-/// ```
-pub async fn caller_async(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<Caller, IpcError> {
+fn validate_caller_inputs(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<String, IpcError> {
+    if conn.unique_name().is_none() {
+        tracing::warn!(
+            target: "ouro_ipc",
+            "caller credentials unavailable: connection has no bus unique name (peer-to-peer)"
+        );
+        return Err(IpcError::Denied {
+            what: "caller",
+            trace: Trace::capture(),
+        });
+    }
     let Some(sender) = hdr.sender() else {
         tracing::warn!(
             target: "ouro_ipc",
@@ -67,8 +64,39 @@ pub async fn caller_async(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<C
             trace: Trace::capture(),
         });
     };
-    let sender_str = sender.as_str().to_owned();
+    Ok(sender.as_str().to_owned())
+}
 
+fn caller_from_credentials(
+    sender_str: String,
+    creds: ConnectionCredentials,
+) -> Result<Caller, IpcError> {
+    let Some(uid) = creds.unix_user_id() else {
+        tracing::warn!(
+            target: "ouro_ipc",
+            sender = %sender_str,
+            "GetConnectionCredentials omitted UnixUserID; failing closed"
+        );
+        return Err(IpcError::Denied {
+            what: "caller",
+            trace: Trace::capture(),
+        });
+    };
+    let pid = creds.process_id();
+    let pidfd = creds.into_process_fd().map(OwnedFd::from);
+
+    Ok(Caller {
+        unique_name: sender_str,
+        uid,
+        pid,
+        pidfd,
+    })
+}
+
+async fn resolve_caller_credentials(
+    conn: &zbus::Connection,
+    sender_str: String,
+) -> Result<Caller, IpcError> {
     let spec = CallSpec {
         dest: DBUS_DEST,
         path: DBUS_PATH,
@@ -96,26 +124,26 @@ pub async fn caller_async(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<C
             }
         };
 
-    let Some(uid) = creds.unix_user_id() else {
-        tracing::warn!(
-            target: "ouro_ipc",
-            sender = %sender_str,
-            "GetConnectionCredentials omitted UnixUserID; failing closed"
-        );
-        return Err(IpcError::Denied {
-            what: "caller",
-            trace: Trace::capture(),
-        });
-    };
-    let pid = creds.process_id();
-    let pidfd = creds.into_process_fd().map(OwnedFd::from);
+    caller_from_credentials(sender_str, creds)
+}
 
-    Ok(Caller {
-        unique_name: sender_str,
-        uid,
-        pid,
-        pidfd,
-    })
+/// Resolve the calling peer's credentials asynchronously inside an `#[zbus::interface]` method.
+///
+/// Fails closed if `conn` is not a bus connection (no unique name), if `hdr` has no sender,
+/// if `GetConnectionCredentials` errors, or if `UnixUserID` is absent from the returned
+/// credentials dictionary.
+///
+/// ```no_run
+/// use ouro_ipc::caller_async;
+///
+/// async fn check(conn: &zbus::Connection, hdr: &zbus::message::Header<'_>) -> Result<u32, ouro_ipc::IpcError> {
+///     let peer = caller_async(conn, hdr).await?;
+///     Ok(peer.uid)
+/// }
+/// ```
+pub async fn caller_async(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<Caller, IpcError> {
+    let sender_str = validate_caller_inputs(conn, hdr)?;
+    resolve_caller_credentials(conn, sender_str).await
 }
 
 /// Synchronously resolve the calling peer's credentials via `GetConnectionCredentials` (uid + pidfd).
@@ -133,13 +161,7 @@ pub async fn caller_async(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<C
 /// ```
 pub fn caller(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<Caller, IpcError> {
     check_reentrancy("caller")?;
-    let Some(sender) = hdr.sender() else {
-        return Err(IpcError::Denied {
-            what: "caller",
-            trace: Trace::capture(),
-        });
-    };
-    let sender_owned = sender.as_str().to_owned();
+    let sender_owned = validate_caller_inputs(conn, hdr)?;
     let conn_clone = conn.clone();
     let ex = ouro_runtime::exec().map_err(|err| {
         tracing::error!(
@@ -154,50 +176,23 @@ pub fn caller(conn: &zbus::Connection, hdr: &Header<'_>) -> Result<Caller, IpcEr
     })?;
 
     ex.run(
-        async move {
-            let spec = CallSpec {
-                dest: DBUS_DEST,
-                path: DBUS_PATH,
-                iface: DBUS_IFACE,
-                method: "GetConnectionCredentials",
-                flags: MethodFlags::NO_AUTO_START,
-                deadline: CALLER_CRED_TIMEOUT,
-            };
-            let creds: ConnectionCredentials =
-                match call_uncached::<(&str,), ConnectionCredentials>(
-                    &conn_clone,
-                    &spec,
-                    &(&sender_owned,),
-                )
-                .await
-                {
-                    Ok(c) => c,
-                    Err(Err(())) => return Err(IpcError::Timeout { what: "caller" }),
-                    Err(Ok(err)) => {
-                        return Err(map_zbus_error(
-                            &err,
-                            "caller",
-                            BusLabel::Session,
-                            Some(DBUS_IFACE),
-                        ));
-                    }
-                };
-            let Some(uid) = creds.unix_user_id() else {
-                return Err(IpcError::Denied {
-                    what: "caller",
-                    trace: Trace::capture(),
-                });
-            };
-            let pid = creds.process_id();
-            let pidfd = creds.into_process_fd().map(OwnedFd::from);
-            Ok(Caller {
-                unique_name: sender_owned,
-                uid,
-                pid,
-                pidfd,
-            })
-        },
+        async move { resolve_caller_credentials(&conn_clone, sender_owned).await },
         CALLER_CRED_TIMEOUT.saturating_add(Duration::from_millis(250)),
     )
     .map_err(|e| map_run_error(e, "caller"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_unix_user_id_fails_closed_without_falling_back_to_root() {
+        let empty = ConnectionCredentials::default();
+        let res = caller_from_credentials(":1.42".to_owned(), empty);
+        assert!(
+            matches!(res, Err(IpcError::Denied { what: "caller", .. })),
+            "missing UnixUserID must return Denied, never uid 0, got {res:?}"
+        );
+    }
 }
