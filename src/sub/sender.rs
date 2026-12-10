@@ -81,6 +81,16 @@ pub(crate) struct WellKnownSender {
     pub(crate) pending_owner_msg: Option<zbus::message::Message>,
 }
 
+/// Outcome of polling the companion `NameOwnerChanged` stream when signal streams are idle.
+pub(crate) enum IdleOwnerPoll {
+    /// A new `NameOwnerChanged` message was buffered into `pending_owner_msg`; re-poll signal
+    /// streams once before applying so earlier-wire signals are never matched against a newer
+    /// owner.
+    Buffered,
+    /// Companion stream returned an error or ended (`None`).
+    Closed(Option<zbus::Error>),
+}
+
 /// Client-side sender filter for one [`crate::Subscription`] pump.
 pub(crate) enum SenderFilter {
     /// No sender restriction.
@@ -169,13 +179,13 @@ impl SenderFilter {
         Ok(())
     }
 
-    /// Drain ready `NameOwnerChanged` events when all signal streams are `Poll::Pending` (so no
-    /// earlier signal can still be waiting in the broadcast buffer) and register `cx` on the
-    /// companion stream.
-    pub(crate) fn poll_when_signals_idle(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Option<zbus::Error>>> {
+    /// Poll the companion `NameOwnerChanged` stream when all signal streams are `Poll::Pending`.
+    ///
+    /// A newly received `NameOwnerChanged` message is stored in `pending_owner_msg` and returns
+    /// [`IdleOwnerPoll::Buffered`] so the caller re-polls all signal streams once before applying,
+    /// preventing a multi-worker wire-order race where an earlier signal arrived after the
+    /// previous signal-stream poll.
+    pub(crate) fn poll_when_signals_idle(&mut self, cx: &mut Context<'_>) -> Poll<IdleOwnerPoll> {
         let Self::WellKnown(wk) = self else {
             return Poll::Pending;
         };
@@ -194,13 +204,14 @@ impl SenderFilter {
             return Poll::Pending;
         };
 
-        loop {
-            match Pin::new(&mut *stream).poll_next(cx) {
-                Poll::Ready(Some(Ok(msg))) => apply_owner_msg(name, owner, &msg),
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(Some(err))),
-                Poll::Ready(None) => return Poll::Ready(Err(None)),
-                Poll::Pending => return Poll::Pending,
+        match Pin::new(stream).poll_next(cx) {
+            Poll::Ready(Some(Ok(msg))) => {
+                *pending_owner_msg = Some(msg);
+                Poll::Ready(IdleOwnerPoll::Buffered)
             }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(IdleOwnerPoll::Closed(Some(err))),
+            Poll::Ready(None) => Poll::Ready(IdleOwnerPoll::Closed(None)),
+            Poll::Pending => Poll::Pending,
         }
     }
 

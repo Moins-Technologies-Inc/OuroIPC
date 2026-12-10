@@ -117,6 +117,7 @@ const fn decode_name_state(raw: u8) -> NameState {
 pub struct NameGuard {
     name: String,
     state: Arc<AtomicU8>,
+    conn: zbus::Connection,
     sub: Subscription,
     inner: Arc<BusInner>,
 }
@@ -153,13 +154,13 @@ impl NameGuard {
 
 impl Drop for NameGuard {
     fn drop(&mut self) {
-        let inner = Arc::clone(&self.inner);
+        if self.state() == NameState::Lost || self.conn.is_closed() {
+            return;
+        }
+        let conn = self.conn.clone();
         let name = self.name.clone();
         let release_fut = async move {
-            let conn_opt = inner.conn.lock().await.clone();
-            if let Some(conn) = conn_opt
-                && !conn.is_closed()
-            {
+            if !conn.is_closed() {
                 let spec = CallSpec {
                     dest: DBUS_DEST,
                     path: DBUS_PATH,
@@ -242,11 +243,7 @@ pub(crate) fn own_name_impl(
                 // immediate grant or immediate handover is never missed.
                 let acquired_stream = match ouro_runtime::time::timeout(
                     call_timeout,
-                    MessageStream::for_match_rule(
-                        acquired_rule.clone(),
-                        &conn,
-                        Some(STREAM_MAX_QUEUED),
-                    ),
+                    MessageStream::for_match_rule(acquired_rule, &conn, Some(STREAM_MAX_QUEUED)),
                 )
                 .await
                 {
@@ -262,11 +259,7 @@ pub(crate) fn own_name_impl(
 
                 let lost_stream = match ouro_runtime::time::timeout(
                     call_timeout,
-                    MessageStream::for_match_rule(
-                        lost_rule.clone(),
-                        &conn,
-                        Some(STREAM_MAX_QUEUED),
-                    ),
+                    MessageStream::for_match_rule(lost_rule, &conn, Some(STREAM_MAX_QUEUED)),
                 )
                 .await
                 {
@@ -344,8 +337,11 @@ pub(crate) fn own_name_impl(
                 let sub = spawn_subscription(
                     &inner_clone,
                     SpawnSubSpec {
-                        conn,
-                        rules: vec![acquired_rule, lost_rule],
+                        conn: conn.clone(),
+                        // Never re-register NameAcquired/NameLost on a reconnected connection:
+                        // ownership is bound to this connection and a new NameGuard will own
+                        // its own rules after reconnect.
+                        rules: Vec::new(),
                         streams: vec![acquired_stream, lost_stream],
                         sender_filter: SenderFilter::BusDaemon,
                         mode: SubMode::NameGuard {
@@ -361,6 +357,7 @@ pub(crate) fn own_name_impl(
                 Ok(NameGuard {
                     name: target_name,
                     state,
+                    conn,
                     sub,
                     inner: inner_clone,
                 })

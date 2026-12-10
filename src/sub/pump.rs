@@ -19,7 +19,9 @@ use zbus::{AsyncDrop, MessageStream, OwnedMatchRule, OwnedObjectPath, OwnedVaria
 use crate::CallOpts;
 use crate::conn::{BusInner, DBUS_IFACE, PROPS_IFACE, invalidate_connection};
 use crate::name::{NameEvent, NameState, encode_name_state};
-use crate::sub::sender::{SenderFilter, get_name_owner_once, name_owner_changed_rule};
+use crate::sub::sender::{
+    IdleOwnerPoll, SenderFilter, get_name_owner_once, name_owner_changed_rule,
+};
 use crate::sub::{ActiveSub, Event, RebindPayload, SubGuard, SubKey, SubMode, Subscription};
 
 /// Generous internal zbus stream buffer so 10,000-signal bursts never drop inside zbus
@@ -197,6 +199,18 @@ async fn run_sub_pump(mut state: PumpState, mut ctrl: PumpControl) {
             break;
         }
 
+        if state.streams.is_empty() {
+            match wait_for_rebind_or_cancel(&mut ctrl).await {
+                Some(payload) => {
+                    if !apply_rebind(&mut state, payload).await {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            continue;
+        }
+
         let action =
             poll_next_pump_event(&mut state.streams, &mut state.sender_filter, &mut ctrl).await;
         match action {
@@ -258,41 +272,51 @@ async fn poll_next_pump_event(
     let notified = ctrl.cancel.notified();
     let mut notified = std::pin::pin!(notified);
     poll_fn(|cx| {
-        if ctrl.cancelled.load(Ordering::Acquire) || notified.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(PumpEvent::Cancelled);
-        }
-        match ctrl.rebind_rx.poll_recv(cx) {
-            Poll::Ready(Some(payload)) => {
-                return Poll::Ready(PumpEvent::Rebound(Box::new(payload)));
+        loop {
+            if ctrl.cancelled.load(Ordering::Acquire) || notified.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(PumpEvent::Cancelled);
             }
-            Poll::Ready(None) => return Poll::Ready(PumpEvent::Cancelled),
-            Poll::Pending => {}
-        }
-        let mut any_pending = false;
-        for stream in streams.iter_mut() {
-            match Pin::new(stream).poll_next(cx) {
-                Poll::Ready(Some(Ok(msg))) => {
-                    if let Err(owner_err) = sender_filter.advance_to_signal_pos(msg.recv_position())
-                    {
-                        return match owner_err {
-                            Some(err) => Poll::Ready(PumpEvent::Message(Err(err))),
-                            None => Poll::Ready(PumpEvent::StreamEnded),
-                        };
-                    }
-                    return Poll::Ready(PumpEvent::Message(Ok(msg)));
+            match ctrl.rebind_rx.poll_recv(cx) {
+                Poll::Ready(Some(payload)) => {
+                    return Poll::Ready(PumpEvent::Rebound(Box::new(payload)));
                 }
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(PumpEvent::Message(Err(err))),
-                Poll::Ready(None) => return Poll::Ready(PumpEvent::StreamEnded),
-                Poll::Pending => any_pending = true,
+                Poll::Ready(None) => return Poll::Ready(PumpEvent::Cancelled),
+                Poll::Pending => {}
             }
-        }
-        if !any_pending {
-            return Poll::Ready(PumpEvent::StreamEnded);
-        }
-        match sender_filter.poll_when_signals_idle(cx) {
-            Poll::Ready(Err(Some(err))) => Poll::Ready(PumpEvent::Message(Err(err))),
-            Poll::Ready(Err(None)) => Poll::Ready(PumpEvent::StreamEnded),
-            Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+            let mut any_pending = false;
+            for stream in streams.iter_mut() {
+                match Pin::new(stream).poll_next(cx) {
+                    Poll::Ready(Some(Ok(msg))) => {
+                        if let Err(owner_err) =
+                            sender_filter.advance_to_signal_pos(msg.recv_position())
+                        {
+                            return match owner_err {
+                                Some(err) => Poll::Ready(PumpEvent::Message(Err(err))),
+                                None => Poll::Ready(PumpEvent::StreamEnded),
+                            };
+                        }
+                        return Poll::Ready(PumpEvent::Message(Ok(msg)));
+                    }
+                    Poll::Ready(Some(Err(err))) => {
+                        return Poll::Ready(PumpEvent::Message(Err(err)));
+                    }
+                    Poll::Ready(None) => return Poll::Ready(PumpEvent::StreamEnded),
+                    Poll::Pending => any_pending = true,
+                }
+            }
+            if !any_pending {
+                return Poll::Ready(PumpEvent::StreamEnded);
+            }
+            match sender_filter.poll_when_signals_idle(cx) {
+                Poll::Ready(IdleOwnerPoll::Buffered) => continue,
+                Poll::Ready(IdleOwnerPoll::Closed(Some(err))) => {
+                    return Poll::Ready(PumpEvent::Message(Err(err)));
+                }
+                Poll::Ready(IdleOwnerPoll::Closed(None)) => {
+                    return Poll::Ready(PumpEvent::StreamEnded);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     })
     .await
