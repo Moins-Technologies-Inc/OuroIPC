@@ -16,8 +16,11 @@ use crate::conn::{
     BusInner, CallSpec, DBUS_DEST, DBUS_IFACE, DBUS_PATH, OwnedBody, PROPS_IFACE, call_uncached,
     check_reentrancy, get_or_connect, invalidate_connection, name_has_owner_once,
 };
+use crate::debug::{Debug1, serve_debug_impl};
 use crate::error::{is_connection_error, map_run_error, map_zbus_error};
 use crate::name::{NameGuard, NameMode, own_name_impl};
+use crate::r19::{check_client_guards, check_r19_start_service, check_r19_with};
+use crate::serve::{Served, Version, serve_impl};
 use crate::sub::{Match, SubOpts, Subscription, subscribe_impl, watch_name_impl, watch_props_impl};
 use crate::target::{validate_bus_name, validate_member};
 use crate::{BusLabel, CallOpts, IpcConfig, IpcError, ServiceUnknownReason, Target};
@@ -138,12 +141,14 @@ impl Bus {
                 kind,
                 cfg: cfg.clone(),
                 conn: Mutex::new(None),
+                conn_gen: AtomicU64::new(0),
                 unique_name: RwLock::new(None),
                 unsupported_warned: AtomicBool::new(false),
                 owner_cache: RwLock::new(HashMap::new()),
                 watched_names: std::sync::Mutex::new(HashMap::new()),
                 subs: std::sync::Mutex::new(HashMap::new()),
                 next_sub_id: AtomicU64::new(1),
+                meta_paths: std::sync::Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -187,6 +192,14 @@ impl Bus {
             .and_then(|guard| guard.clone())
     }
 
+    pub(crate) fn exec(&self) -> &ouro_runtime::Exec {
+        &self.inner.exec
+    }
+
+    pub(crate) fn config(&self) -> &IpcConfig {
+        &self.inner.cfg
+    }
+
     /// Invoke a D-Bus method synchronously with `NO_AUTO_START` and `opts` (never auto-retried, E15).
     ///
     /// ```no_run
@@ -216,7 +229,14 @@ impl Bus {
         let _span = ouro_runtime::perf_span!("ipc.call", what = to.what, member = method).entered();
         to.validate()?;
         validate_member(method, to.what)?;
-        check_reentrancy(to.what)?;
+        check_client_guards(
+            to.dest,
+            method,
+            opts,
+            to.what,
+            false,
+            ouro_runtime::on_async_worker(),
+        )?;
 
         let bus_label = self.inner.kind.label();
         let owned_body = OwnedBody::from_body(body, to.what, bus_label)?;
@@ -326,7 +346,14 @@ impl Bus {
     {
         let _span = ouro_runtime::perf_span!("ipc.call", what = to.what, member = prop).entered();
         to.validate()?;
-        check_reentrancy(to.what)?;
+        check_client_guards(
+            to.dest,
+            prop,
+            CallOpts::DEFAULT,
+            to.what,
+            false,
+            ouro_runtime::on_async_worker(),
+        )?;
 
         let bus_label = self.inner.kind.label();
         let call_timeout = CallOpts::DEFAULT.resolve_timeout(&self.inner.cfg);
@@ -399,7 +426,14 @@ impl Bus {
         let _span =
             ouro_runtime::perf_span!("ipc.call", what = to.what, member = "GetAll").entered();
         to.validate()?;
-        check_reentrancy(to.what)?;
+        check_client_guards(
+            to.dest,
+            "GetAll",
+            CallOpts::DEFAULT,
+            to.what,
+            false,
+            ouro_runtime::on_async_worker(),
+        )?;
 
         let bus_label = self.inner.kind.label();
         let call_timeout = CallOpts::DEFAULT.resolve_timeout(&self.inner.cfg);
@@ -493,7 +527,14 @@ impl Bus {
     ) -> Result<(), IpcError> {
         let _span = ouro_runtime::perf_span!("ipc.call", what = to.what, member = prop).entered();
         to.validate()?;
-        check_reentrancy(to.what)?;
+        check_client_guards(
+            to.dest,
+            prop,
+            opts,
+            to.what,
+            true,
+            ouro_runtime::on_async_worker(),
+        )?;
 
         let bus_label = self.inner.kind.label();
         let flags = opts.method_flags();
@@ -573,6 +614,21 @@ impl Bus {
         own_name_impl(&self.inner, name, mode)
     }
 
+    /// Export `iface` at `path` and automatically export `tech.moins.Ouro.Meta1` on `path`.
+    pub fn serve<I: zbus::object_server::Interface>(
+        &self,
+        path: &str,
+        iface: I,
+        version: Version,
+    ) -> Result<Served, IpcError> {
+        serve_impl(&self.inner, path, iface, version)
+    }
+
+    /// Export `tech.moins.Ouro.Debug1` at `/tech/moins/Ouro/Debug` (session bus only).
+    pub fn serve_debug(&self, debug: Debug1) -> Result<Served, IpcError> {
+        serve_debug_impl(&self.inner, debug)
+    }
+
     /// Escape hatch running an async closure with the underlying [`zbus::Connection`] under `opts.timeout`.
     ///
     /// Third-party generated proxies built inside `f` must use `CacheProperties::No`; their calls
@@ -587,6 +643,7 @@ impl Bus {
         Fut: Future<Output = zbus::Result<R>> + Send + 'static,
         R: Send + 'static,
     {
+        check_r19_with("ipc")?;
         check_reentrancy("ipc")?;
         let bus_label = self.inner.kind.label();
         let call_timeout = opts.resolve_timeout(&self.inner.cfg);
@@ -633,6 +690,7 @@ impl Bus {
         what: &'static str,
     ) -> Result<(), IpcError> {
         validate_bus_name(name, what)?;
+        check_r19_start_service(name, what)?;
         let allowed = match why {
             Activation::AllowListed => ACTIVATABLE.contains(&name),
             Activation::UserRequested => true,

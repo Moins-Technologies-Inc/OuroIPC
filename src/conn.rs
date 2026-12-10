@@ -74,12 +74,14 @@ pub(crate) struct BusInner {
     pub(crate) kind: BusKind,
     pub(crate) cfg: IpcConfig,
     pub(crate) conn: Mutex<Option<zbus::Connection>>,
+    pub(crate) conn_gen: AtomicU64,
     pub(crate) unique_name: RwLock<Option<String>>,
     pub(crate) unsupported_warned: AtomicBool,
     pub(crate) owner_cache: RwLock<HashMap<String, Option<String>>>,
     pub(crate) watched_names: std::sync::Mutex<HashMap<String, usize>>,
     pub(crate) subs: std::sync::Mutex<HashMap<u64, crate::sub::ActiveSub>>,
     pub(crate) next_sub_id: AtomicU64,
+    pub(crate) meta_paths: std::sync::Mutex<HashMap<(u64, String), crate::serve::PathVersionsMap>>,
 }
 
 impl BusInner {
@@ -117,12 +119,24 @@ async fn build_connection(kind: &BusKind) -> zbus::Result<zbus::Connection> {
     }
 }
 
+fn clear_meta_paths(inner: &BusInner) {
+    let mut guard = inner
+        .meta_paths
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
+}
+
 fn store_connection(
     slot: &mut Option<zbus::Connection>,
-    unique_slot: &RwLock<Option<String>>,
+    inner: &BusInner,
     conn: &zbus::Connection,
     bus_label: BusLabel,
-) {
+) -> u64 {
+    let conn_id = inner
+        .conn_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
     let uname = conn.unique_name().map(ToString::to_string);
     tracing::info!(
         target: "ouro_ipc",
@@ -130,10 +144,12 @@ fn store_connection(
         unique_name = uname.as_deref().unwrap_or(""),
         "D-Bus connected"
     );
-    if let Ok(mut name_guard) = unique_slot.write() {
+    if let Ok(mut name_guard) = inner.unique_name.write() {
         *name_guard = uname;
     }
+    clear_meta_paths(inner);
     *slot = Some(conn.clone());
+    conn_id
 }
 
 pub(crate) async fn get_or_connect(
@@ -141,6 +157,16 @@ pub(crate) async fn get_or_connect(
     what: &'static str,
     allow_backoff: bool,
 ) -> Result<zbus::Connection, IpcError> {
+    get_or_connect_with_id(inner, what, allow_backoff)
+        .await
+        .map(|(_, conn)| conn)
+}
+
+pub(crate) async fn get_or_connect_with_id(
+    inner: &Arc<BusInner>,
+    what: &'static str,
+    allow_backoff: bool,
+) -> Result<(u64, zbus::Connection), IpcError> {
     let bus_label = inner.kind.label();
     if inner.kind.is_unsupported_address() {
         if !inner.unsupported_warned.swap(true, Ordering::Relaxed) {
@@ -156,7 +182,8 @@ pub(crate) async fn get_or_connect(
     let mut guard = inner.conn.lock().await;
     if let Some(existing) = guard.as_ref() {
         if !existing.is_closed() {
-            return Ok(existing.clone());
+            let conn_id = inner.conn_gen.load(Ordering::Acquire);
+            return Ok((conn_id, existing.clone()));
         }
         *guard = None;
         if let Ok(mut name_slot) = inner.unique_name.write() {
@@ -165,6 +192,7 @@ pub(crate) async fn get_or_connect(
         if let Ok(mut cache) = inner.owner_cache.write() {
             cache.clear();
         }
+        clear_meta_paths(inner);
     }
 
     let connect_timeout = Duration::from_millis(u64::from(*inner.cfg.connect_timeout_ms()));
@@ -172,9 +200,9 @@ pub(crate) async fn get_or_connect(
 
     let first_res = match timeout(connect_timeout, build_connection(&inner.kind)).await {
         Ok(Ok(conn)) => {
-            store_connection(&mut guard, &inner.unique_name, &conn, bus_label);
+            let conn_id = store_connection(&mut guard, inner, &conn, bus_label);
             crate::sub::reestablish_subscriptions(inner, &conn).await;
-            return Ok(conn);
+            return Ok((conn_id, conn));
         }
         Ok(Err(err)) => {
             if is_fd_limit_zbus(&err) || !allow_backoff {
@@ -214,9 +242,9 @@ pub(crate) async fn get_or_connect(
             .await;
         match timeout(connect_timeout, build_connection(&inner.kind)).await {
             Ok(Ok(conn)) => {
-                store_connection(&mut guard, &inner.unique_name, &conn, bus_label);
+                let conn_id = store_connection(&mut guard, inner, &conn, bus_label);
                 crate::sub::reestablish_subscriptions(inner, &conn).await;
-                return Ok(conn);
+                return Ok((conn_id, conn));
             }
             Ok(Err(err)) => {
                 if is_fd_limit_zbus(&err) {
@@ -258,6 +286,7 @@ pub(crate) async fn invalidate_connection(inner: &Arc<BusInner>, failed: &zbus::
         if let Ok(mut cache) = inner.owner_cache.write() {
             cache.clear();
         }
+        clear_meta_paths(inner);
     }
 }
 

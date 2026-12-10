@@ -109,6 +109,19 @@ impl IpcConfig {
     pub fn set_read_retries(&mut self, retries: u8) {
         self.read_retries = retries.min(5);
     }
+
+    /// Override `debug_interface` (controls whether `tech.moins.Ouro.Debug1` may be exported).
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_debug_interface(false);
+    /// assert!(!*cfg.debug_interface());
+    /// ```
+    pub fn set_debug_interface(&mut self, enabled: bool) {
+        self.debug_interface = enabled;
+    }
 }
 
 ouro_config::section! {
