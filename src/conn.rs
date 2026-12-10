@@ -1,6 +1,7 @@
 //! Internal connection lifecycle, lazy reconnect, and uncached proxy call helpers.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -75,6 +76,10 @@ pub(crate) struct BusInner {
     pub(crate) conn: Mutex<Option<zbus::Connection>>,
     pub(crate) unique_name: RwLock<Option<String>>,
     pub(crate) unsupported_warned: AtomicBool,
+    pub(crate) owner_cache: RwLock<HashMap<String, Option<String>>>,
+    pub(crate) watched_names: std::sync::Mutex<HashMap<String, usize>>,
+    pub(crate) subs: std::sync::Mutex<HashMap<u64, crate::sub::ActiveSub>>,
+    pub(crate) next_sub_id: AtomicU64,
 }
 
 impl BusInner {
@@ -165,6 +170,7 @@ pub(crate) async fn get_or_connect(
     let first_res = match timeout(connect_timeout, build_connection(&inner.kind)).await {
         Ok(Ok(conn)) => {
             store_connection(&mut guard, &inner.unique_name, &conn, bus_label);
+            crate::sub::reestablish_subscriptions(inner, &conn).await;
             return Ok(conn);
         }
         Ok(Err(err)) => {
@@ -206,6 +212,7 @@ pub(crate) async fn get_or_connect(
         match timeout(connect_timeout, build_connection(&inner.kind)).await {
             Ok(Ok(conn)) => {
                 store_connection(&mut guard, &inner.unique_name, &conn, bus_label);
+                crate::sub::reestablish_subscriptions(inner, &conn).await;
                 return Ok(conn);
             }
             Ok(Err(err)) => {
@@ -244,6 +251,9 @@ pub(crate) async fn invalidate_connection(inner: &Arc<BusInner>, failed: &zbus::
         *guard = None;
         if let Ok(mut name_guard) = inner.unique_name.write() {
             *name_guard = None;
+        }
+        if let Ok(mut cache) = inner.owner_cache.write() {
+            cache.clear();
         }
     }
 }

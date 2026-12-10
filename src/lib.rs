@@ -15,10 +15,15 @@ mod config;
 mod conn;
 mod error;
 mod macros;
+mod name;
+pub mod portal;
+mod sub;
 mod target;
 
 pub use bus::{ACTIVATABLE, Activation, Bus, BusKind, Props};
 pub use call::{CallOpts, CallTimeout};
 pub use config::{AppIpcConfig, IpcConfig};
 pub use error::{BusLabel, IpcError, ServiceUnknownReason, map_fdo_error, map_zbus_error};
+pub use name::{NameEvent, NameGuard, NameMode, NameState};
+pub use sub::{Event, Match, SubOpts, Subscription};
 pub use target::Target;

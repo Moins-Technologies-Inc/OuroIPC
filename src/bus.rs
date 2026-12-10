@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -17,6 +17,8 @@ use crate::conn::{
     check_reentrancy, get_or_connect, invalidate_connection, name_has_owner_once,
 };
 use crate::error::{is_connection_error, map_run_error, map_zbus_error};
+use crate::name::{NameGuard, NameMode, own_name_impl};
+use crate::sub::{Match, SubOpts, Subscription, subscribe_impl, watch_name_impl, watch_props_impl};
 use crate::target::{validate_bus_name, validate_member};
 use crate::{BusLabel, CallOpts, IpcConfig, IpcError, ServiceUnknownReason, Target};
 
@@ -138,6 +140,10 @@ impl Bus {
                 conn: Mutex::new(None),
                 unique_name: RwLock::new(None),
                 unsupported_warned: AtomicBool::new(false),
+                owner_cache: RwLock::new(HashMap::new()),
+                watched_names: std::sync::Mutex::new(HashMap::new()),
+                subs: std::sync::Mutex::new(HashMap::new()),
+                next_sub_id: AtomicU64::new(1),
             }),
         }
     }
@@ -255,11 +261,19 @@ impl Bus {
     }
 
     /// Query `org.freedesktop.DBus.NameHasOwner` with `NO_AUTO_START` (idempotent read, E15).
+    ///
+    /// When an active [`Bus::watch_name`] subscription is tracking `name`, serves the result
+    /// directly from the `watch_name`-fed owner cache without a D-Bus round trip.
     pub fn name_has_owner(&self, name: &str) -> Result<bool, IpcError> {
         let _span =
             ouro_runtime::perf_span!("ipc.call", what = "dbus", member = "NameHasOwner").entered();
         validate_bus_name(name, "dbus")?;
         check_reentrancy("dbus")?;
+        if let Ok(cache) = self.inner.owner_cache.read()
+            && let Some(owner_opt) = cache.get(name)
+        {
+            return Ok(owner_opt.is_some());
+        }
 
         let bus_label = self.inner.kind.label();
         let call_timeout = CallOpts::DEFAULT.resolve_timeout(&self.inner.cfg);
@@ -530,6 +544,33 @@ impl Bus {
                 outer_deadline,
             )
             .map_err(|e| map_run_error(e, what))?
+    }
+
+    /// Subscribe to D-Bus signals matching `rule` using a coalescing queue (R11).
+    ///
+    /// Dropping the returned [`Subscription`] removes the D-Bus match rule (`RemoveMatch`).
+    pub fn subscribe(&self, rule: Match<'_>, opts: SubOpts) -> Result<Subscription, IpcError> {
+        subscribe_impl(&self.inner, rule, opts)
+    }
+
+    /// Subscribe to `PropertiesChanged` signals for `to` (coalesced per property, R11).
+    ///
+    /// Checks `NameHasOwner` first for well-known names and never activates the target (R7).
+    pub fn watch_props(&self, to: &Target<'_>) -> Result<Subscription, IpcError> {
+        watch_props_impl(&self.inner, to)
+    }
+
+    /// Watch `NameOwnerChanged` for well-known `name` and keep the internal owner cache updated.
+    pub fn watch_name(&self, name: &str) -> Result<Subscription, IpcError> {
+        watch_name_impl(&self.inner, name)
+    }
+
+    /// Request ownership of well-known `name` in `mode` (R14).
+    ///
+    /// Subscribes to `NameAcquired` and `NameLost` (`arg0 = name`) **before** calling
+    /// `RequestName` so an immediate grant or handover is never missed.
+    pub fn own_name(&self, name: &str, mode: NameMode) -> Result<NameGuard, IpcError> {
+        own_name_impl(&self.inner, name, mode)
     }
 
     /// Escape hatch running an async closure with the underlying [`zbus::Connection`] under `opts.timeout`.
