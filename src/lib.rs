@@ -20,6 +20,7 @@ mod conn;
 mod debug;
 mod error;
 mod macros;
+pub mod module;
 mod name;
 pub mod portal;
 pub mod r19;
@@ -37,6 +38,10 @@ pub use caller::{Caller, caller, caller_async};
 pub use config::{AppIpcConfig, IpcConfig};
 pub use debug::{DEBUG1_IFACE, DEBUG1_PATH, Debug1, DebugHooks, TimingRow};
 pub use error::{BusLabel, IpcError, ServiceUnknownReason, map_fdo_error, map_zbus_error};
+pub use module::{
+    MODULE_HOST1_IFACE, MODULE_HOST1_PATH, MODULE1_IFACE, MODULE1_PATH, Module1, ModuleHandler,
+    ModuleHost1, ModuleHostHandler,
+};
 pub use name::{NameEvent, NameGuard, NameMode, NameState};
 pub use r19::{Origin, current_origin};
 pub use serve::{BusyGuard, BusyHandle, META1_IFACE, MetaVersions, Served, Version};

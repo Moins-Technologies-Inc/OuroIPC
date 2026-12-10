@@ -1,0 +1,36 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+  "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="tech.moins.Ouro.Module1">
+    <method name="Hello">
+      <arg name="host_api" type="(qq)" direction="in"/>
+      <arg name="granted" type="as" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg type="(qq)" direction="out"/>
+      <arg type="a{sv}" direction="out"/>
+    </method>
+    <method name="View">
+      <arg name="since" type="t" direction="in"/>
+      <arg type="t" direction="out"/>
+      <arg type="a(uusa{sv})" direction="out"/>
+    </method>
+    <method name="Invoke">
+      <arg name="node" type="u" direction="in"/>
+      <arg name="action" type="s" direction="in"/>
+      <arg name="args" type="a{sv}" direction="in"/>
+      <arg type="u" direction="out"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="Configure">
+      <arg name="values" type="a{sv}" direction="in"/>
+    </method>
+    <method name="Stop"/>
+    <signal name="ViewChanged">
+      <arg name="seq" type="t"/>
+    </signal>
+    <signal name="Notice">
+      <arg name="level" type="u"/>
+      <arg name="text" type="s"/>
+    </signal>
+  </interface>
+</node>
