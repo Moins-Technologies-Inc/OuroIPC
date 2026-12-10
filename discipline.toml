@@ -1,0 +1,9 @@
+# Expected-outcome error variants exempted from carrying `ouro_runtime::error::Trace`
+# (CORE-007 rev 6.4, CORE-011).
+outcomes = [
+    "IpcError::ServiceUnknown",
+    "IpcError::Timeout",
+    "IpcError::NeedsInteraction",
+    "IpcError::NotAuthorized",
+    "IpcError::ForwardedPrivileged",
+]

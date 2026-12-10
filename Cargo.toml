@@ -1,0 +1,43 @@
+[package]
+name = "ouro-ipc"
+version = "0.1.0"
+description = "D-Bus connection, client/service helpers, versioned Ouro interfaces, and module wire protocol (CORE-007)"
+edition = "2024"
+rust-version = "1.100"
+license = "LicenseRef-FCL-1.0"
+publish = false
+
+[lib]
+name = "ouro_ipc"
+path = "src/lib.rs"
+
+[dependencies]
+ouro-config = { git = "https://github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "9034dc7fe195c87cf2a26de4f7173dbb79c359de", default-features = false, features = ["store"] }
+ouro-runtime = { git = "https://github.com/Moins-Technologies-Inc/OuroRuntime.git", rev = "1dad88dffc67f007eb4f8d46f62a494fa4613270", default-features = false }
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+zbus = { version = "6.6.0", default-features = false, features = ["tokio", "proxy", "service", "tracing", "p2p"] }
+
+[dev-dependencies]
+ouro-test = { git = "https://github.com/Moins-Technologies-Inc/OuroTest.git", rev = "b927c950be27f0895e2e64f2bcf2ee37b5996a7d", default-features = false, features = ["discipline", "dbus", "log", "runtime"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process"] }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+
+[lints.cargo]
+unused_dependencies = "deny"
