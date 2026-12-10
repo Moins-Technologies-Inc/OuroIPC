@@ -16,7 +16,9 @@ use crate::conn::{
     get_or_connect, invalidate_connection,
 };
 use crate::error::{is_connection_error, map_run_error, map_zbus_error};
-use crate::sub::{Match, STREAM_MAX_QUEUED, SubMode, Subscription, spawn_subscription};
+use crate::sub::{
+    Match, STREAM_MAX_QUEUED, SenderFilter, SpawnSubSpec, SubMode, Subscription, spawn_subscription,
+};
 use crate::{CallOpts, IpcError};
 
 const REQUEST_NAME_ALLOW_REPLACEMENT: u32 = 0x1;
@@ -341,16 +343,19 @@ pub(crate) fn own_name_impl(
                 let state = Arc::new(AtomicU8::new(encode_name_state(initial_state)));
                 let sub = spawn_subscription(
                     &inner_clone,
-                    conn,
-                    vec![acquired_rule, lost_rule],
-                    vec![acquired_stream, lost_stream],
-                    SubMode::NameGuard {
-                        name: target_name.clone(),
-                        state: Arc::clone(&state),
+                    SpawnSubSpec {
+                        conn,
+                        rules: vec![acquired_rule, lost_rule],
+                        streams: vec![acquired_stream, lost_stream],
+                        sender_filter: SenderFilter::BusDaemon,
+                        mode: SubMode::NameGuard {
+                            name: target_name.clone(),
+                            state: Arc::clone(&state),
+                        },
+                        capacity,
+                        what: "ipc",
+                        watched_name: None,
                     },
-                    capacity,
-                    "ipc",
-                    None,
                 );
 
                 Ok(NameGuard {

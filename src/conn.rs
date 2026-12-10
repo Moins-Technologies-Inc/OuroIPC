@@ -162,6 +162,9 @@ pub(crate) async fn get_or_connect(
         if let Ok(mut name_slot) = inner.unique_name.write() {
             *name_slot = None;
         }
+        if let Ok(mut cache) = inner.owner_cache.write() {
+            cache.clear();
+        }
     }
 
     let connect_timeout = Duration::from_millis(u64::from(*inner.cfg.connect_timeout_ms()));

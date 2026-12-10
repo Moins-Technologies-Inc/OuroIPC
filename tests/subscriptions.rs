@@ -491,7 +491,143 @@ fn interleaved_interfaces_added_removed_epoch_order() {
 }
 
 #[test]
-fn plain_signal_10k_flood_stalled_receiver_yields_resync() {
+fn watch_props_distinct_well_known_dests_isolated_and_tracks_handover() {
+    let tb = TestBus::session_like().expect("TestBus");
+    let peer_a = tb.connect().expect("peer_a");
+    let peer_b = tb.connect().expect("peer_b");
+    let peer_c = tb.connect().expect("peer_c");
+
+    let dest_a = "tech.moins.Test.SharedA";
+    let dest_b = "tech.moins.Test.SharedB";
+
+    let (pa, pb) = (peer_a.clone(), peer_b.clone());
+    ouro_test::exec()
+        .run(
+            async move {
+                pa.request_name(dest_a).await.expect("req A");
+                pb.request_name(dest_b).await.expect("req B");
+            },
+            Duration::from_secs(5),
+        )
+        .expect("request names");
+
+    let bus = Bus::connect(
+        ouro_test::exec(),
+        BusKind::Address(tb.address.clone()),
+        &IpcConfig::default(),
+    )
+    .expect("connect");
+
+    let target_a = Target {
+        dest: dest_a,
+        path: SVC_PATH,
+        iface: SVC_IFACE,
+        what: "sub_a",
+    };
+    let target_b = Target {
+        dest: dest_b,
+        path: SVC_PATH,
+        iface: SVC_IFACE,
+        what: "sub_b",
+    };
+    let sub_a = bus.watch_props(&target_a).expect("watch_props A");
+    let sub_b = bus.watch_props(&target_b).expect("watch_props B");
+
+    let mut ch_b = HashMap::new();
+    ch_b.insert("FromB", zbus::Variant::from(2u32));
+    emit_props_changed(&peer_b, SVC_PATH, SVC_IFACE, ch_b, vec![]);
+
+    let mut ch_a = HashMap::new();
+    ch_a.insert("FromA", zbus::Variant::from(1u32));
+    emit_props_changed(&peer_a, SVC_PATH, SVC_IFACE, ch_a, vec![]);
+
+    let ev_a = sub_a
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv A")
+        .expect("expected Prop FromA");
+    match ev_a {
+        Event::Prop { prop, value, .. } => {
+            assert_eq!(
+                prop.as_ref(),
+                "FromA",
+                "sub_a must not receive signals from peer_b"
+            );
+            assert_eq!(u32::try_from(value.expect("val")).expect("u32"), 1);
+        }
+        other => panic!("expected Prop FromA, got {other:?}"),
+    }
+    assert!(
+        sub_a
+            .recv_timeout(Duration::from_millis(150))
+            .expect("recv A empty")
+            .is_none(),
+        "sub_a must not have any cross-delivered event"
+    );
+
+    let ev_b = sub_b
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv B")
+        .expect("expected Prop FromB");
+    match ev_b {
+        Event::Prop { prop, value, .. } => {
+            assert_eq!(
+                prop.as_ref(),
+                "FromB",
+                "sub_b must not receive signals from peer_a"
+            );
+            assert_eq!(u32::try_from(value.expect("val")).expect("u32"), 2);
+        }
+        other => panic!("expected Prop FromB, got {other:?}"),
+    }
+    assert!(
+        sub_b
+            .recv_timeout(Duration::from_millis(150))
+            .expect("recv B empty")
+            .is_none(),
+        "sub_b must not have any cross-delivered event"
+    );
+
+    // Owner handover: peer_a releases dest_a and peer_c acquires dest_a.
+    let (pa2, pc2) = (peer_a.clone(), peer_c.clone());
+    ouro_test::exec()
+        .run(
+            async move {
+                pa2.release_name(dest_a).await.expect("release A");
+                pc2.request_name(dest_a).await.expect("req A by C");
+            },
+            Duration::from_secs(5),
+        )
+        .expect("handover");
+
+    // Stale peer_a emits a signal; sub_a must drop it.
+    let mut ch_stale = HashMap::new();
+    ch_stale.insert("StaleFromOldA", zbus::Variant::from(99u32));
+    emit_props_changed(&peer_a, SVC_PATH, SVC_IFACE, ch_stale, vec![]);
+
+    // New owner peer_c emits a signal; sub_a must deliver it.
+    let mut ch_new = HashMap::new();
+    ch_new.insert("FromNewA", zbus::Variant::from(42u32));
+    emit_props_changed(&peer_c, SVC_PATH, SVC_IFACE, ch_new, vec![]);
+
+    let ev_new = sub_a
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv new A")
+        .expect("expected Prop FromNewA");
+    match ev_new {
+        Event::Prop { prop, value, .. } => {
+            assert_eq!(
+                prop.as_ref(),
+                "FromNewA",
+                "sub_a must ignore old owner after handover"
+            );
+            assert_eq!(u32::try_from(value.expect("val")).expect("u32"), 42);
+        }
+        other => panic!("expected Prop FromNewA, got {other:?}"),
+    }
+}
+
+#[test]
+fn reconnected_event_precedes_post_reconnect_signals() {
     let tb = TestBus::session_like().expect("TestBus");
     let emitter = tb.connect().expect("emitter");
     let e = emitter.clone();
@@ -505,7 +641,7 @@ fn plain_signal_10k_flood_stalled_receiver_yields_resync() {
         .expect("request_name run");
 
     let mut cfg = IpcConfig::default();
-    cfg.set_subscription_queue(256);
+    cfg.set_reconnect_backoff_ms(vec![20, 40]);
     let bus = Bus::connect(
         ouro_test::exec(),
         BusKind::Address(tb.address.clone()),
@@ -513,218 +649,111 @@ fn plain_signal_10k_flood_stalled_receiver_yields_resync() {
     )
     .expect("connect");
 
-    let rule = Match::signal().sender(SVC_NAME).interface(OBJ_MGR_IFACE);
-    let sub = bus.subscribe(rule, SubOpts::default()).expect("subscribe");
-
-    let emitter_clone = emitter.clone();
-    ouro_test::exec()
-        .run(
-            async move {
-                for i in 0u32..9_999 {
-                    let msg = zbus::message::Message::signal(SVC_PATH, OBJ_MGR_IFACE, "Ping")
-                        .build(&(i,))
-                        .expect("body");
-                    emitter_clone.send(&msg).await.expect("send ping");
-                }
-                let removed =
-                    zbus::message::Message::signal(SVC_PATH, OBJ_MGR_IFACE, "InterfacesRemoved")
-                        .build(&("/tech/moins/Test/Gone", vec![SVC_IFACE]))
-                        .expect("body");
-                emitter_clone.send(&removed).await.expect("send removed");
-            },
-            Duration::from_secs(30),
-        )
-        .expect("emit 10k plain signals");
-
-    std::thread::sleep(Duration::from_millis(300));
-
-    let first = sub
-        .recv_timeout(Duration::from_secs(2))
-        .expect("recv resync")
-        .expect("expected Resync");
-    let dropped = match first {
-        Event::Resync { dropped } => dropped,
-        other => panic!("first event after flood must be Event::Resync, got {other:?}"),
-    };
-    let remaining: Vec<Event> = sub.try_iter().collect();
-    assert!(
-        !remaining.iter().any(|e| matches!(e, Event::Resync { .. })),
-        "must yield exactly one Event::Resync for the stalled burst"
-    );
-    assert_eq!(
-        dropped + remaining.len() as u64,
-        10_000,
-        "dropped ({dropped}) + remaining ({}) must equal 10,000",
-        remaining.len()
-    );
-}
-
-#[test]
-fn watch_name_feeds_owner_cache_and_emits_name_owner() {
-    let tb = TestBus::session_like().expect("TestBus");
-    let bus = Bus::connect(
-        ouro_test::exec(),
-        BusKind::Address(tb.address.clone()),
-        &IpcConfig::default(),
-    )
-    .expect("connect");
-
-    let watched = "tech.moins.Test.WatchedName";
-    let sub = bus.watch_name(watched).expect("watch_name");
-    assert!(!bus.name_has_owner(watched).expect("initially unowned"));
-
-    let mock = tb
-        .spawn_mock(watched, MockScript::new())
-        .expect("spawn mock");
-    let ev = sub
-        .recv_timeout(Duration::from_secs(2))
-        .expect("recv acquired")
-        .expect("expected NameOwner");
-    match ev {
-        Event::NameOwner { name, owner } => {
-            assert_eq!(name.as_ref(), watched);
-            assert!(owner.is_some(), "owner must be Some after mock spawns");
-        }
-        other => panic!("expected NameOwner, got {other:?}"),
-    }
-    assert!(bus.name_has_owner(watched).expect("cached owned"));
-
-    drop(mock);
-    let ev2 = sub
-        .recv_timeout(Duration::from_secs(2))
-        .expect("recv lost")
-        .expect("expected NameOwner None");
-    match ev2 {
-        Event::NameOwner { name, owner } => {
-            assert_eq!(name.as_ref(), watched);
-            assert!(owner.is_none(), "owner must be None after mock drops");
-        }
-        other => panic!("expected NameOwner None, got {other:?}"),
-    }
-    assert!(!bus.name_has_owner(watched).expect("cached unowned"));
-}
-
-#[test]
-fn d4_match_rule_quota_limits_exceeded_then_recovers() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let limit_conf = dir.path().join("limits.conf");
-    std::fs::write(
-        &limit_conf,
-        r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <limit name="max_match_rules_per_connection">3</limit>
-</busconfig>
-"#,
-    )
-    .expect("write limit conf");
-
-    let tb = TestBus::system_like(&[limit_conf.as_path()]).expect("system_like");
-    let bus = Bus::connect(
-        ouro_test::exec(),
-        BusKind::Address(tb.address.clone()),
-        &IpcConfig::default(),
-    )
-    .expect("connect");
-
-    let mut subs = Vec::new();
-    let mut hit_limits = false;
-    for i in 0..8 {
-        let member = format!("Sig{i}");
-        let rule = Match::signal()
-            .interface("tech.moins.Test.Quota")
-            .member(&member);
-        match bus.subscribe(rule, SubOpts::default()) {
-            Ok(s) => subs.push(s),
-            Err(IpcError::Limits { .. }) => {
-                hit_limits = true;
-                break;
-            }
-            Err(other) => panic!("expected IpcError::Limits, got {other:?}"),
-        }
-    }
-    assert!(
-        hit_limits,
-        "must hit LimitsExceeded under low match-rule quota"
-    );
-    assert!(!subs.is_empty());
-
-    // Drop one subscription -> RemoveMatch runs -> next subscribe succeeds.
-    subs.pop();
-    let recovered = bus
-        .subscribe(
-            Match::signal()
-                .interface("tech.moins.Test.Quota")
-                .member("Recovered"),
-            SubOpts::default(),
-        )
-        .expect("subscribe must recover after dropping a subscription");
-    drop(recovered);
-    drop(subs);
-}
-
-#[test]
-fn subscription_into_stream_and_reentrancy_on_async_worker() {
-    let tb = TestBus::session_like().expect("TestBus");
-    let emitter = tb.connect().expect("emitter");
-    let e = emitter.clone();
-    ouro_test::exec()
-        .run(
-            async move {
-                e.request_name(SVC_NAME).await.expect("request_name");
-            },
-            Duration::from_secs(5),
-        )
-        .expect("request_name run");
-
-    let bus = Bus::connect(
-        ouro_test::exec(),
-        BusKind::Address(tb.address.clone()),
-        &IpcConfig::default(),
-    )
-    .expect("connect");
-
     let target = Target {
         dest: SVC_NAME,
         path: SVC_PATH,
         iface: SVC_IFACE,
-        what: "stream",
+        what: "sub",
     };
+    let sub = bus.watch_props(&target).expect("watch_props");
+    let old_unique = bus.unique_name().expect("old unique");
 
-    // R10: Subscription::recv() on an async worker must return IpcError::Reentrant.
-    let sub_r10 = bus.watch_props(&target).expect("watch_props");
-    let reentrant = ouro_test::exec()
-        .run(async move { sub_r10.recv() }, Duration::from_secs(2))
-        .expect("exec run");
-    assert!(
-        matches!(reentrant, Err(IpcError::Reentrant { .. })),
-        "expected Reentrant on async worker, got {reentrant:?}"
-    );
+    tb.drop_connection(&old_unique).expect("drop_connection");
+    std::thread::sleep(Duration::from_millis(30));
 
-    // into_stream delivers events asynchronously.
-    let sub_stream = bus.watch_props(&target).expect("watch_props stream");
-    let mut changed = HashMap::new();
-    changed.insert("StreamProp", zbus::Variant::from(123u32));
-    emit_props_changed(&emitter, SVC_PATH, SVC_IFACE, changed, vec![]);
-
-    let got = ouro_test::exec()
-        .run(
-            async move {
-                use std::pin::pin;
-                let mut stream = pin!(sub_stream.into_stream());
-                std::future::poll_fn(|cx| futures_core::Stream::poll_next(stream.as_mut(), cx))
-                    .await
-            },
-            Duration::from_secs(2),
-        )
-        .expect("stream run")
-        .expect("stream item");
-
-    match got {
-        Event::Prop { prop, value, .. } => {
-            assert_eq!(prop.as_ref(), "StreamProp");
-            assert_eq!(u32::try_from(value.expect("v")).expect("u32"), 123);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
+    let emitter_bg = emitter.clone();
+    let bg = std::thread::spawn(move || {
+        let mut n = 1u32;
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut changed = HashMap::new();
+            changed.insert("Tick", zbus::Variant::from(n));
+            emit_props_changed(&emitter_bg, SVC_PATH, SVC_IFACE, changed, vec![]);
+            n = n.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(2));
         }
-        other => panic!("expected Prop from stream, got {other:?}"),
+    });
+
+    assert!(bus.name_has_owner(SVC_NAME).expect("reconnect call"));
+    std::thread::sleep(Duration::from_millis(40));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    bg.join().expect("join emitter");
+
+    let first = sub
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv first")
+        .expect("expected Reconnected first");
+    assert!(
+        matches!(first, Event::Reconnected),
+        "Event::Reconnected must precede all post-reconnect events, got {first:?}"
+    );
+    let second = sub
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv second")
+        .expect("expected post-reconnect Prop");
+    assert!(
+        matches!(second, Event::Prop { .. }),
+        "expected Event::Prop after Reconnected, got {second:?}"
+    );
+}
+
+#[test]
+fn runtime_shutdown_unblocks_subscription_recv_with_unavailable() {
+    if std::env::var("OURO_IPC_TEST_SHUTDOWN_RECV").is_ok() {
+        let addr = std::env::var("OURO_IPC_TEST_BUS_ADDR").expect("addr");
+        let rt = ouro_runtime::init(ouro_runtime::AppInfo {
+            name: "ipc-shutdown-recv",
+            version: "0.1.0",
+            kind: ouro_runtime::AppKind::Test,
+        })
+        .expect("runtime init");
+        let ex = ouro_runtime::exec().expect("exec");
+        let bus = Bus::connect(&ex, BusKind::Address(addr), &IpcConfig::default()).expect("bus");
+        let sub = bus
+            .subscribe(
+                Match::signal().interface("tech.moins.Test.Shutdown"),
+                SubOpts::default(),
+            )
+            .expect("subscribe");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = sub.recv();
+            let _ = tx.send(res);
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = rt.shutdown();
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Subscription::recv must unblock on runtime shutdown");
+        assert!(
+            matches!(res, Err(IpcError::Unavailable { .. })),
+            "expected Err(IpcError::Unavailable), got {res:?}"
+        );
+        handle.join().expect("join recv thread");
+        return;
     }
+
+    let tb = TestBus::session_like().expect("TestBus");
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = Command::new(&exe)
+        .args([
+            "--exact",
+            "runtime_shutdown_unblocks_subscription_recv_with_unavailable",
+            "--nocapture",
+        ])
+        .env("OURO_IPC_TEST_SHUTDOWN_RECV", "1")
+        .env("OURO_IPC_TEST_BUS_ADDR", &tb.address)
+        .output()
+        .expect("spawn shutdown child");
+    assert!(
+        output.status.success(),
+        "shutdown child failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

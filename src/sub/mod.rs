@@ -2,20 +2,22 @@
 //! CORE-007 acceptances 6, 7, 9, 18; R10, R11).
 
 mod pump;
+mod sender;
+mod setup;
 
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_core::Stream;
 use ouro_runtime::RecvError;
 use ouro_runtime::error::Trace;
-use ouro_runtime::queue::{Coalescing, Item, Producer};
+use ouro_runtime::queue::{Coalescing, Item};
 use tokio::sync::{Notify, mpsc, oneshot};
-use zbus::names::{BusName, InterfaceName, MemberName, OwnedInterfaceName};
+use zbus::names::{BusName, InterfaceName, MemberName, OwnedInterfaceName, OwnedUniqueName};
 use zbus::{MatchRule, MessageStream, ObjectPath, OwnedMatchRule, OwnedObjectPath, OwnedVariant};
 
 use crate::conn::BusInner;
@@ -23,9 +25,10 @@ use crate::name::NameEvent;
 use crate::{BusLabel, IpcError};
 
 pub(crate) use pump::{
-    STREAM_MAX_QUEUED, reestablish_subscriptions, spawn_subscription, subscribe_impl,
-    watch_name_impl, watch_props_impl,
+    STREAM_MAX_QUEUED, SpawnSubSpec, reestablish_subscriptions, spawn_subscription,
 };
+pub(crate) use sender::SenderFilter;
+pub(crate) use setup::{subscribe_impl, watch_name_impl, watch_props_impl};
 
 /// D-Bus signal match rule builder for [`crate::Bus::subscribe`].
 ///
@@ -288,13 +291,17 @@ pub(crate) enum SubMode {
     NameGuard { name: String, state: Arc<AtomicU8> },
 }
 
+pub(crate) struct RebindPayload {
+    pub(crate) streams: Vec<MessageStream>,
+    pub(crate) owner_stream: Option<MessageStream>,
+    pub(crate) initial_owner: Option<OwnedUniqueName>,
+}
+
 pub(crate) struct ActiveSub {
     pub(crate) rules: Vec<OwnedMatchRule>,
-    pub(crate) rebind_tx: mpsc::UnboundedSender<Vec<MessageStream>>,
-    pub(crate) producer: Producer<SubKey, Event>,
-    pub(crate) seq: Arc<AtomicU64>,
-    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) rebind_tx: mpsc::UnboundedSender<RebindPayload>,
     pub(crate) watched_name: Option<String>,
+    pub(crate) sender_filter_name: Option<String>,
 }
 
 pub(crate) struct SubGuard {

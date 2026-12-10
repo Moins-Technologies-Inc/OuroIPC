@@ -246,3 +246,70 @@ fn unique_mode_rejects_second_owner() {
         "expected NameExists, got {err:?}"
     );
 }
+
+#[test]
+fn name_guard_disconnect_and_reconnect_marks_lost_before_reconnected() {
+    let tb = TestBus::session_like().expect("TestBus");
+    let mut cfg = IpcConfig::default();
+    cfg.set_reconnect_backoff_ms(vec![20, 40]);
+
+    let bus1 = Bus::connect(
+        ouro_test::exec(),
+        BusKind::Address(tb.address.clone()),
+        &cfg,
+    )
+    .expect("connect 1");
+    let bus2 = Bus::connect(
+        ouro_test::exec(),
+        BusKind::Address(tb.address.clone()),
+        &cfg,
+    )
+    .expect("connect 2");
+
+    let name = "tech.moins.Test.DisconnectLost";
+    let guard1 = bus1.own_name(name, NameMode::Unique).expect("own 1");
+    assert_eq!(guard1.state(), NameState::Owner);
+
+    let init_ev = guard1
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv initial")
+        .expect("expected initial Acquired");
+    assert!(matches!(init_ev, Event::Name(NameEvent::Acquired)));
+
+    let old_unique = bus1.unique_name().expect("old unique");
+    tb.drop_connection(&old_unique).expect("drop bus1");
+    std::thread::sleep(Duration::from_millis(50));
+
+    let _guard2 = bus2
+        .own_name(name, NameMode::Unique)
+        .expect("bus2 must acquire name after bus1 disconnects");
+
+    assert!(bus1.name_has_owner(name).expect("bus1 reconnect"));
+
+    assert_eq!(
+        guard1.state(),
+        NameState::Lost,
+        "guard1 must transition to NameState::Lost on disconnect/reconnect"
+    );
+
+    let first = guard1
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv first")
+        .expect("expected NameEvent::Lost");
+    assert!(
+        matches!(first, Event::Name(NameEvent::Lost)),
+        "Event::Name(NameEvent::Lost) must precede Event::Reconnected, got {first:?}"
+    );
+
+    let second = guard1
+        .events()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv second")
+        .expect("expected Event::Reconnected");
+    assert!(
+        matches!(second, Event::Reconnected),
+        "expected Event::Reconnected after NameEvent::Lost, got {second:?}"
+    );
+}

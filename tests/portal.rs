@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ouro_ipc::portal::{Appearance, read_appearance, watch_appearance};
-use ouro_ipc::{Bus, BusKind, Event, IpcConfig, IpcError};
+use ouro_ipc::{Bus, BusKind, Event, IpcConfig, IpcError, Match, SubOpts};
 use ouro_test::dbus::{MockScript, MockStep, TestBus};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -269,4 +269,80 @@ fn live_portal_read() {
     assert!(app.reduced_motion <= 1);
     let _sub = watch_appearance(&bus).expect("live watch_appearance");
     let _ = rt.shutdown();
+}
+
+#[test]
+fn portal_watch_appearance_ignores_spoofed_peer_when_broad_signal_active() {
+    let tb = TestBus::session_like().expect("TestBus");
+    let real_portal = tb.connect().expect("real portal");
+    let spoof_peer = tb.connect().expect("spoof peer");
+    let rp = real_portal.clone();
+    ouro_test::exec()
+        .run(
+            async move {
+                rp.request_name(PORTAL_DEST).await.expect("req portal");
+            },
+            Duration::from_secs(5),
+        )
+        .expect("req portal run");
+
+    let bus = Bus::connect(
+        ouro_test::exec(),
+        BusKind::Address(tb.address.clone()),
+        &IpcConfig::default(),
+    )
+    .expect("connect");
+
+    let _broad = bus
+        .subscribe(Match::signal(), SubOpts::default())
+        .expect("broad subscribe");
+    let sub = watch_appearance(&bus).expect("watch_appearance");
+
+    let (sp, rp2) = (spoof_peer.clone(), real_portal.clone());
+    ouro_test::exec()
+        .run(
+            async move {
+                let spoof_val = zbus::Variant::from(2u32).try_to_owned().expect("v");
+                let spoof_msg =
+                    zbus::message::Message::signal(PORTAL_PATH, PORTAL_IFACE, "SettingChanged")
+                        .build(&(APPEARANCE_NS, "color-scheme", spoof_val))
+                        .expect("spoof body");
+                sp.send(&spoof_msg).await.expect("send spoof");
+
+                let real_val = zbus::Variant::from(1u32).try_to_owned().expect("v");
+                let real_msg =
+                    zbus::message::Message::signal(PORTAL_PATH, PORTAL_IFACE, "SettingChanged")
+                        .build(&(APPEARANCE_NS, "color-scheme", real_val))
+                        .expect("real body");
+                rp2.send(&real_msg).await.expect("send real");
+            },
+            Duration::from_secs(5),
+        )
+        .expect("emit spoof + real");
+
+    let ev = sub
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv")
+        .expect("expected real SettingChanged");
+    match ev {
+        Event::Signal(msg) => {
+            let (_ns, key, val): (String, String, zbus::OwnedVariant) = msg
+                .body()
+                .deserialize()
+                .expect("deserialize SettingChanged");
+            assert_eq!(key, "color-scheme");
+            assert_eq!(
+                u32::try_from(val).expect("u32"),
+                1,
+                "watch_appearance must ignore spoofed SettingChanged from non-owner peer"
+            );
+        }
+        other => panic!("expected Event::Signal(SettingChanged), got {other:?}"),
+    }
+    assert!(
+        sub.recv_timeout(Duration::from_millis(150))
+            .expect("recv empty")
+            .is_none(),
+        "watch_appearance must not deliver any extra spoofed events"
+    );
 }
