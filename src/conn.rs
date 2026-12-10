@@ -80,6 +80,7 @@ pub(crate) struct BusInner {
     pub(crate) watched_names: std::sync::Mutex<HashMap<String, usize>>,
     pub(crate) subs: std::sync::Mutex<HashMap<u64, crate::sub::ActiveSub>>,
     pub(crate) next_sub_id: AtomicU64,
+    pub(crate) meta_paths: std::sync::Mutex<HashMap<String, crate::serve::PathVersionsMap>>,
 }
 
 impl BusInner {
