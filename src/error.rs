@@ -190,6 +190,14 @@ pub enum IpcError {
         /// Creation-site trace.
         trace: Trace,
     },
+    /// Requested well-known bus name is already owned by another peer (`RequestName` `Exists`).
+    #[error("name already owned: {name}")]
+    NameExists {
+        /// Well-known bus name that is already owned.
+        name: String,
+        /// Creation-site trace.
+        trace: Trace,
+    },
     /// Other remote D-Bus error name (message text is intentionally excluded).
     #[error("{what}: D-Bus error ({name})")]
     Remote {

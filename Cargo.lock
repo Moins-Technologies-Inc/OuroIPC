@@ -338,6 +338,7 @@ dependencies = [
 name = "ouro-ipc"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "ouro-config 0.1.0 (git+https://github.com/Moins-Technologies-Inc/OuroConfig.git?rev=9034dc7fe195c87cf2a26de4f7173dbb79c359de)",
  "ouro-runtime",
  "ouro-test",

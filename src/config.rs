@@ -71,6 +71,19 @@ impl IpcConfig {
         self.interactive_timeout_ms = ms.clamp(1_000, 600_000);
     }
 
+    /// Override `subscription_queue`, clamping to the declared range `16..=65_536`.
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_subscription_queue(4);
+    /// assert_eq!(*cfg.subscription_queue(), 16);
+    /// ```
+    pub fn set_subscription_queue(&mut self, capacity: u32) {
+        self.subscription_queue = capacity.clamp(16, 65_536);
+    }
+
     /// Override `reconnect_backoff_ms`.
     ///
     /// ```

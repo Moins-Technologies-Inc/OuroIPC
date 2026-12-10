@@ -20,6 +20,7 @@ error-trace = ["ouro-runtime/error-trace"]
 
 [dependencies]
 ouro-config = { git = "https://github.com/Moins-Technologies-Inc/OuroConfig.git", rev = "9034dc7fe195c87cf2a26de4f7173dbb79c359de", default-features = false, features = ["store"] }
+futures-core = { version = "0.3.34", default-features = false }
 ouro-runtime = { git = "https://github.com/Moins-Technologies-Inc/OuroRuntime.git", rev = "1dad88dffc67f007eb4f8d46f62a494fa4613270", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
