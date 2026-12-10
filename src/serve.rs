@@ -262,6 +262,10 @@ impl Served {
     pub fn interface(&self) -> &str {
         self.iface_name.as_str()
     }
+
+    pub(crate) fn connection(&self) -> &zbus::Connection {
+        &self.conn
+    }
 }
 
 impl Drop for Served {
