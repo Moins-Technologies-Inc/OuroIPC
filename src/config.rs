@@ -2,6 +2,15 @@
 
 ouro_config::section! {
     /// D-Bus client and service configuration (`[ipc]`).
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// assert_eq!(*cfg.method_timeout_ms(), 3_000);
+    /// cfg.set_method_timeout_ms(500);
+    /// assert_eq!(*cfg.method_timeout_ms(), 500);
+    /// ```
     pub struct IpcConfig in "ipc" (version = 1) {
         /// Default method call timeout in milliseconds (`CallTimeout::Method`).
         method_timeout_ms: u32 = 3_000, range = 100..=60_000, reload = hot;
@@ -23,34 +32,81 @@ ouro_config::section! {
 }
 
 impl IpcConfig {
-    /// Override `method_timeout_ms`.
+    /// Override `method_timeout_ms`, clamping to the declared range `100..=60_000`.
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_method_timeout_ms(50);
+    /// assert_eq!(*cfg.method_timeout_ms(), 100);
+    /// ```
     pub fn set_method_timeout_ms(&mut self, ms: u32) {
-        self.method_timeout_ms = ms;
+        self.method_timeout_ms = ms.clamp(100, 60_000);
     }
 
-    /// Override `connect_timeout_ms`.
+    /// Override `connect_timeout_ms`, clamping to the declared range `100..=60_000`.
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_connect_timeout_ms(1_500);
+    /// assert_eq!(*cfg.connect_timeout_ms(), 1_500);
+    /// ```
     pub fn set_connect_timeout_ms(&mut self, ms: u32) {
-        self.connect_timeout_ms = ms;
+        self.connect_timeout_ms = ms.clamp(100, 60_000);
     }
 
-    /// Override `interactive_timeout_ms`.
+    /// Override `interactive_timeout_ms`, clamping to the declared range `1_000..=600_000`.
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_interactive_timeout_ms(120_000);
+    /// assert_eq!(*cfg.interactive_timeout_ms(), 120_000);
+    /// ```
     pub fn set_interactive_timeout_ms(&mut self, ms: u32) {
-        self.interactive_timeout_ms = ms;
+        self.interactive_timeout_ms = ms.clamp(1_000, 600_000);
     }
 
     /// Override `reconnect_backoff_ms`.
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_reconnect_backoff_ms(vec![50, 200]);
+    /// assert_eq!(cfg.reconnect_backoff_ms(), &[50, 200]);
+    /// ```
     pub fn set_reconnect_backoff_ms(&mut self, schedule: Vec<u32>) {
         self.reconnect_backoff_ms = schedule;
     }
 
-    /// Override `read_retries`.
+    /// Override `read_retries`, clamping to the declared range `0..=5`.
+    ///
+    /// ```
+    /// use ouro_ipc::IpcConfig;
+    ///
+    /// let mut cfg = IpcConfig::default();
+    /// cfg.set_read_retries(10);
+    /// assert_eq!(*cfg.read_retries(), 5);
+    /// ```
     pub fn set_read_retries(&mut self, retries: u8) {
-        self.read_retries = retries;
+        self.read_retries = retries.min(5);
     }
 }
 
 ouro_config::section! {
     /// Application single-instance configuration (`[app]`).
+    ///
+    /// ```
+    /// use ouro_ipc::AppIpcConfig;
+    ///
+    /// let cfg = AppIpcConfig::default();
+    /// assert!(*cfg.single_instance());
+    /// ```
     pub struct AppIpcConfig in "app" (version = 1) {
         /// Enforce single-instance forwarding over the session bus.
         single_instance: bool = true, reload = restart;
@@ -82,5 +138,58 @@ mod tests {
         let cfg = AppIpcConfig::default();
         assert!(*cfg.single_instance());
         assert_eq!(AppIpcConfig::NAMESPACE, "app");
+    }
+
+    #[test]
+    fn setters_clamp_to_declared_ranges() {
+        let mut cfg = IpcConfig::default();
+
+        cfg.set_method_timeout_ms(0);
+        assert_eq!(*cfg.method_timeout_ms(), 100);
+        cfg.set_method_timeout_ms(999_999);
+        assert_eq!(*cfg.method_timeout_ms(), 60_000);
+        cfg.set_method_timeout_ms(2_500);
+        assert_eq!(*cfg.method_timeout_ms(), 2_500);
+
+        cfg.set_connect_timeout_ms(1);
+        assert_eq!(*cfg.connect_timeout_ms(), 100);
+        cfg.set_connect_timeout_ms(999_999);
+        assert_eq!(*cfg.connect_timeout_ms(), 60_000);
+
+        cfg.set_interactive_timeout_ms(50);
+        assert_eq!(*cfg.interactive_timeout_ms(), 1_000);
+        cfg.set_interactive_timeout_ms(9_000_000);
+        assert_eq!(*cfg.interactive_timeout_ms(), 600_000);
+
+        cfg.set_read_retries(99);
+        assert_eq!(*cfg.read_retries(), 5);
+        cfg.set_read_retries(0);
+        assert_eq!(*cfg.read_retries(), 0);
+
+        let mut errs = Vec::new();
+        cfg.validate(&mut errs);
+        assert!(errs.is_empty(), "clamped config must validate: {errs:?}");
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn schema_json_includes_ipc_and_app_sections() {
+        let registry = ouro_config::Registry::builder()
+            .with::<IpcConfig>()
+            .with::<AppIpcConfig>()
+            .build()
+            .expect("registry build");
+        let schema = ouro_config::schema_json(&registry, None);
+        let text = schema.to_string();
+        assert!(text.contains("\"ipc\""), "schema missing ipc: {text}");
+        assert!(text.contains("\"app\""), "schema missing app: {text}");
+        assert!(
+            text.contains("method_timeout_ms"),
+            "schema missing method_timeout_ms: {text}"
+        );
+        assert!(
+            text.contains("single_instance"),
+            "schema missing single_instance: {text}"
+        );
     }
 }

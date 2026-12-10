@@ -2,9 +2,11 @@
 //! `sync_client!`, concurrent serve + signals + sync calls (Spike S1), and off-runtime
 //! `zbus::Error::Unsupported` (CORE-007 acceptances 2, 4, 13; Spike S1 #2).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+static SPAN_TEST_LOCK: RwLock<()> = RwLock::new(());
 
 use ouro_ipc::{Bus, BusKind, CallOpts, CallTimeout, IpcConfig, IpcError, Target};
 use ouro_test::dbus::TestBus;
@@ -90,6 +92,7 @@ fn spawn_demo_service(bus: &TestBus) -> (zbus::Connection, Arc<AtomicU8>, Arc<At
 
 #[test]
 fn call_props_sync_client_and_interactive_auth_flag() {
+    let _span_guard = SPAN_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tb = TestBus::session_like().expect("TestBus");
     let (_svc_conn, last_flags, calls) = spawn_demo_service(&tb);
 
@@ -260,6 +263,7 @@ fn target_validation_rejects_bad_names_before_bus_io() {
 
 #[test]
 fn concurrent_serve_signal_and_sync_calls_on_current_thread_exec() {
+    let _span_guard = SPAN_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let tb = TestBus::session_like().expect("TestBus");
     let (svc_conn, _last_flags, _calls) = spawn_demo_service(&tb);
 
@@ -306,4 +310,90 @@ fn concurrent_serve_signal_and_sync_calls_on_current_thread_exec() {
         w.join().expect("worker join");
     }
     emitter.wait().expect("emitter join");
+}
+
+#[test]
+fn sync_client_emits_single_ipc_call_span_per_call() {
+    let _span_guard = SPAN_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    use std::sync::atomic::AtomicUsize;
+
+    struct SpanCounter {
+        ipc_call_spans: Arc<AtomicUsize>,
+        next_id: AtomicUsize,
+    }
+
+    impl tracing::Subscriber for SpanCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let meta = attrs.metadata();
+            if meta.target() == "ouro_perf" && meta.name() == "ipc.call" {
+                self.ipc_call_spans.fetch_add(1, Ordering::SeqCst);
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::span::Id::from_u64(id as u64)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let tb = TestBus::session_like().expect("TestBus");
+    let (_svc_conn, _last_flags, _calls) = spawn_demo_service(&tb);
+    let cfg = IpcConfig::default();
+    let bus = Bus::connect(
+        ouro_test::exec(),
+        BusKind::Address(tb.address.clone()),
+        &cfg,
+    )
+    .expect("Bus::connect");
+    let client = DemoClient::new(bus);
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let sub = SpanCounter {
+        ipc_call_spans: Arc::clone(&count),
+        next_id: AtomicUsize::new(0),
+    };
+
+    tracing::subscriber::with_default(sub, || {
+        tracing::callsite::rebuild_interest_cache();
+        count.store(0, Ordering::SeqCst);
+        let _ = client.version().expect("version");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "ro prop must emit 1 ipc.call span"
+        );
+
+        count.store(0, Ordering::SeqCst);
+        let _ = client.enabled().expect("enabled");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "rw getter must emit 1 ipc.call span"
+        );
+
+        count.store(0, Ordering::SeqCst);
+        client
+            .set_enabled(false, CallOpts::DEFAULT)
+            .expect("set_enabled");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "rw setter must emit 1 ipc.call span"
+        );
+
+        count.store(0, Ordering::SeqCst);
+        let _ = client.echo("hi", CallOpts::DEFAULT).expect("echo");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "method must emit 1 ipc.call span"
+        );
+    });
 }

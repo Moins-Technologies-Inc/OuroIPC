@@ -318,15 +318,138 @@ fn d4_connection_drop_reconnects_and_dead_bus_gives_up_cleanly() {
     assert_ne!(old_unique, new_unique);
 
     // Dead bus: gives up after backoff sum and leaves no background reconnect loop running.
+    let dead_dir = tempfile::tempdir().expect("dead bus tempdir");
+    let dead_sock = dead_dir.path().join("nonexistent-dead-bus.sock");
     let dead_bus = Bus::lazy(
         ouro_test::exec(),
-        BusKind::Address("unix:path=/tmp/ouro-ipc-nonexistent-dead-bus.sock".into()),
+        BusKind::Address(format!("unix:path={}", dead_sock.display())),
         &cfg,
     );
     let err = dead_bus
         .name_has_owner("org.freedesktop.DBus")
         .expect_err("dead bus must fail");
     assert!(matches!(err, IpcError::Unavailable { .. }), "got {err:?}");
+}
+
+#[test]
+fn d4_dead_bus_give_up_leaves_zero_wakeups() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    if std::env::var("OURO_IPC_TEST_DEAD_BUS_IDLE").is_ok() {
+        let dead_dir = tempfile::tempdir().expect("dead bus tempdir");
+        let dead_sock = dead_dir.path().join("nonexistent-dead-bus.sock");
+        let mut cfg = IpcConfig::default();
+        cfg.set_reconnect_backoff_ms(vec![20, 40]);
+        let dead_bus = Bus::lazy(
+            ouro_test::exec(),
+            BusKind::Address(format!("unix:path={}", dead_sock.display())),
+            &cfg,
+        );
+        let err = dead_bus
+            .name_has_owner("org.freedesktop.DBus")
+            .expect_err("dead bus must fail");
+        assert!(matches!(err, IpcError::Unavailable { .. }), "got {err:?}");
+
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "READY").expect("signal ready");
+        stdout.flush().expect("flush");
+        // Hold process idle while parent measures /proc/<pid>/task/*/status wakeups.
+        std::thread::sleep(Duration::from_secs(3));
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(&exe)
+        .args([
+            "--exact",
+            "d4_dead_bus_give_up_leaves_zero_wakeups",
+            "--nocapture",
+        ])
+        .env("OURO_IPC_TEST_DEAD_BUS_IDLE", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn dead-bus child");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut ready = false;
+    while reader.read_line(&mut line).expect("read line") > 0 {
+        if line.trim() == "READY" {
+            ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(ready, "dead-bus child did not report READY");
+
+    let report = ouro_test::idle::idle_probe_with_options(
+        child.id(),
+        Duration::from_millis(500),
+        &ouro_test::idle::DriverAllowList::default(),
+        ouro_test::idle::IdleProbeOptions {
+            settle: Duration::from_millis(150),
+            window_restarts: 1,
+        },
+    )
+    .expect("idle_probe_with_options");
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert_eq!(
+        report.gated_per_s, 0.0,
+        "dead-bus give-up must leave zero wakeups/armed timers, got report: {report:?}"
+    );
+}
+
+#[test]
+fn d4_in_flight_connection_drop_fails_unavailable_and_recovers() {
+    let tb = TestBus::session_like().expect("TestBus");
+    let script = MockScript::new().on("Ping", MockStep::NeverReply).on(
+        "Ping",
+        MockStep::Reply(zbus::Variant::from(77u32).try_to_owned().expect("v77")),
+    );
+    let _mock = tb
+        .spawn_mock("tech.moins.Test.InFlightDrop", script)
+        .expect("spawn mock");
+
+    let mut cfg = IpcConfig::default();
+    cfg.set_reconnect_backoff_ms(vec![30, 60, 120]);
+    let bus = Bus::connect(
+        ouro_test::exec(),
+        BusKind::Address(tb.address.clone()),
+        &cfg,
+    )
+    .expect("connect");
+    let t = target("tech.moins.Test.InFlightDrop");
+    let old_unique = bus.unique_name().expect("unique name");
+
+    let b = bus.clone();
+    let handle = std::thread::spawn(move || {
+        b.call::<(), u32>(
+            &target("tech.moins.Test.InFlightDrop"),
+            "Ping",
+            &(),
+            CallOpts::DEFAULT.with_timeout(CallTimeout::Ms(3_000)),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    tb.drop_connection(&old_unique).expect("drop_connection");
+
+    let first = handle.join().expect("join");
+    assert!(
+        matches!(first, Err(IpcError::Unavailable { .. })),
+        "in-flight call dropped by bus must fail with IpcError::Unavailable, got {first:?}"
+    );
+
+    let val: u32 = bus
+        .call(&t, "Ping", &(), CallOpts::DEFAULT)
+        .expect("subsequent call must recover on reconnect");
+    assert_eq!(val, 77);
+    let new_unique = bus.unique_name().expect("new unique name");
+    assert_ne!(old_unique, new_unique);
 }
 
 #[test]

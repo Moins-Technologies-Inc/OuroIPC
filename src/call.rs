@@ -32,6 +32,20 @@ pub enum CallTimeout {
 ///
 /// Every outgoing message unconditionally sets `NO_AUTO_START` (R7); `CallOpts` can only
 /// additionally opt into `ALLOW_INTERACTIVE_AUTH` via [`CallOpts::interactive`].
+///
+/// ```
+/// use ouro_ipc::{CallOpts, CallTimeout, IpcConfig};
+/// use std::time::Duration;
+/// use zbus::proxy::MethodFlags;
+///
+/// let cfg = IpcConfig::default();
+/// assert!(CallOpts::DEFAULT.method_flags().contains(MethodFlags::NO_AUTO_START));
+/// assert!(!CallOpts::DEFAULT.interactive_auth);
+///
+/// let interactive = CallOpts::interactive();
+/// assert!(interactive.interactive_auth);
+/// assert_eq!(interactive.resolve_timeout(&cfg), Duration::from_secs(300));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallOpts {
     /// Call deadline selection.

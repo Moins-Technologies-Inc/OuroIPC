@@ -22,10 +22,3 @@ pub use call::{CallOpts, CallTimeout};
 pub use config::{AppIpcConfig, IpcConfig};
 pub use error::{BusLabel, IpcError, ServiceUnknownReason, map_fdo_error, map_zbus_error};
 pub use target::Target;
-
-/// Internal re-exports used by [`sync_client!`]; not part of the semver contract.
-#[doc(hidden)]
-pub mod __private {
-    pub use ouro_runtime::perf_span;
-    pub use zbus;
-}

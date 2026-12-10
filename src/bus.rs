@@ -21,12 +21,32 @@ use crate::target::{validate_bus_name, validate_member};
 use crate::{BusLabel, CallOpts, IpcConfig, IpcError, ServiceUnknownReason, Target};
 
 /// Property map returned by [`Bus::get_all`].
+///
+/// ```
+/// use ouro_ipc::Props;
+///
+/// let props = Props::new();
+/// assert!(props.is_empty());
+/// ```
 pub type Props = HashMap<String, OwnedVariant>;
 
 /// Ouro-owned well-known names permitted for [`Activation::AllowListed`] activation (R7).
+///
+/// ```
+/// use ouro_ipc::ACTIVATABLE;
+///
+/// assert!(ACTIVATABLE.contains(&"tech.moins.Ouro.Privileged"));
+/// ```
 pub const ACTIVATABLE: &[&str] = &["tech.moins.Ouro.Privileged"];
 
 /// Bus target selector.
+///
+/// ```
+/// use ouro_ipc::BusKind;
+///
+/// let kind = BusKind::Address("unix:path=/tmp/example.sock".into());
+/// assert_ne!(kind, BusKind::Session);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusKind {
     /// System bus (`DBUS_SYSTEM_BUS_ADDRESS` or `/run/dbus/system_bus_socket`).
@@ -55,6 +75,12 @@ impl BusKind {
 }
 
 /// Authorisation reason for explicit service activation via [`Bus::start_service`].
+///
+/// ```
+/// use ouro_ipc::Activation;
+///
+/// assert_ne!(Activation::AllowListed, Activation::UserRequested);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
     /// Name must appear in [`ACTIVATABLE`].
@@ -64,6 +90,22 @@ pub enum Activation {
 }
 
 /// Shared, cheaply cloneable handle to one D-Bus connection per bus per process (R1).
+///
+/// ```no_run
+/// use ouro_ipc::{Bus, BusKind, CallOpts, IpcConfig, Target};
+///
+/// let rt = ouro_runtime::init(ouro_runtime::AppInfo {
+///     name: "ipc-doc",
+///     version: "0.1.0",
+///     kind: ouro_runtime::AppKind::Cli,
+/// })?;
+/// let ex = ouro_runtime::exec()?;
+/// let bus = Bus::lazy(&ex, BusKind::Session, &IpcConfig::default());
+/// let has_dbus = bus.name_has_owner("org.freedesktop.DBus")?;
+/// assert!(has_dbus);
+/// let _ = rt.shutdown();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone)]
 pub struct Bus {
     inner: Arc<BusInner>,
@@ -71,6 +113,21 @@ pub struct Bus {
 
 impl Bus {
     /// Create a lazy [`Bus`] that connects on first use without blocking or failing.
+    ///
+    /// ```
+    /// use ouro_ipc::{Bus, BusKind, IpcConfig};
+    ///
+    /// let rt = ouro_runtime::init(ouro_runtime::AppInfo {
+    ///     name: "ipc-lazy-doc",
+    ///     version: "0.1.0",
+    ///     kind: ouro_runtime::AppKind::Test,
+    /// })?;
+    /// let ex = ouro_runtime::exec()?;
+    /// let bus = Bus::lazy(&ex, BusKind::Session, &IpcConfig::default());
+    /// assert!(bus.unique_name().is_none());
+    /// let _ = rt.shutdown();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[must_use]
     pub fn lazy(ex: &ouro_runtime::Exec, kind: BusKind, cfg: &IpcConfig) -> Self {
         Self {
@@ -86,6 +143,16 @@ impl Bus {
     }
 
     /// Eagerly connect to the target bus on `ex`.
+    ///
+    /// ```no_run
+    /// use ouro_ipc::{Bus, BusKind, IpcConfig};
+    ///
+    /// # fn demo(ex: &ouro_runtime::Exec) -> Result<(), ouro_ipc::IpcError> {
+    /// let bus = Bus::connect(ex, BusKind::Session, &IpcConfig::default())?;
+    /// assert!(bus.unique_name().is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn connect(
         ex: &ouro_runtime::Exec,
         kind: BusKind,
@@ -115,6 +182,20 @@ impl Bus {
     }
 
     /// Invoke a D-Bus method synchronously with `NO_AUTO_START` and `opts` (never auto-retried, E15).
+    ///
+    /// ```no_run
+    /// use ouro_ipc::{Bus, CallOpts, Target};
+    ///
+    /// # fn demo(bus: &Bus) -> Result<String, ouro_ipc::IpcError> {
+    /// let target = Target {
+    ///     dest: "org.freedesktop.DBus",
+    ///     path: "/org/freedesktop/DBus",
+    ///     iface: "org.freedesktop.DBus",
+    ///     what: "dbus",
+    /// };
+    /// bus.call(&target, "GetId", &(), CallOpts::DEFAULT)
+    /// # }
+    /// ```
     pub fn call<B, R>(
         &self,
         to: &Target<'_>,
@@ -496,6 +577,14 @@ impl Bus {
     ///
     /// Only names in [`ACTIVATABLE`] (with [`Activation::AllowListed`]) or calls with
     /// [`Activation::UserRequested`] are permitted.
+    ///
+    /// ```no_run
+    /// use ouro_ipc::{Activation, Bus};
+    ///
+    /// # fn demo(bus: &Bus) -> Result<(), ouro_ipc::IpcError> {
+    /// bus.start_service("tech.moins.Ouro.Privileged", Activation::AllowListed, "privileged")
+    /// # }
+    /// ```
     pub fn start_service(
         &self,
         name: &str,

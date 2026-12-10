@@ -8,6 +8,12 @@ use thiserror::Error;
 use zbus::fdo;
 
 /// Identifies which bus an [`IpcError::Unavailable`] occurred on (without leaking socket paths).
+///
+/// ```
+/// use ouro_ipc::BusLabel;
+///
+/// assert_ne!(BusLabel::System, BusLabel::Session);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BusLabel {
     /// The system D-Bus daemon.
@@ -19,6 +25,12 @@ pub enum BusLabel {
 }
 
 /// Reason a target service was unavailable.
+///
+/// ```
+/// use ouro_ipc::ServiceUnknownReason;
+///
+/// assert_ne!(ServiceUnknownReason::NotRunning, ServiceUnknownReason::Activation);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceUnknownReason {
     /// No peer currently owns the well-known name (and `NO_AUTO_START` prevented activation).
@@ -33,6 +45,16 @@ pub enum ServiceUnknownReason {
 /// `ForwardedPrivileged`) are declared in `discipline.toml` and carry no [`Trace`].
 /// Failure variants carry [`Trace`] (captured in debug builds) and never include remote
 /// message bodies or free-form remote error text in [`std::fmt::Display`].
+///
+/// ```
+/// use ouro_ipc::{IpcError, ServiceUnknownReason};
+///
+/// let err = IpcError::ServiceUnknown {
+///     what: "network",
+///     reason: ServiceUnknownReason::NotRunning,
+/// };
+/// assert_eq!(err.to_string(), "network: service not running");
+/// ```
 #[derive(Debug, Error)]
 pub enum IpcError {
     /// Target bus is not reachable or disconnected.
@@ -236,10 +258,35 @@ pub(crate) fn map_run_error(err: RunError, what: &'static str) -> IpcError {
             kind: source.kind(),
             trace,
         },
-        RunError::Panicked { .. } | RunError::ShuttingDown | _ => IpcError::Runtime {
-            what,
-            trace: Trace::capture(),
-        },
+        RunError::Panicked { .. } => {
+            tracing::error!(
+                target: "ouro_ipc",
+                what,
+                "ouro-runtime task panicked during IPC call"
+            );
+            IpcError::Runtime {
+                what,
+                trace: Trace::capture(),
+            }
+        }
+        RunError::ShuttingDown => {
+            tracing::error!(
+                target: "ouro_ipc",
+                what,
+                "ouro-runtime executor is shutting down"
+            );
+            IpcError::Runtime {
+                what,
+                trace: Trace::capture(),
+            }
+        }
+        _ => {
+            tracing::error!(target: "ouro_ipc", what, "unexpected ouro-runtime error");
+            IpcError::Runtime {
+                what,
+                trace: Trace::capture(),
+            }
+        }
     }
 }
 
@@ -309,6 +356,21 @@ fn map_error_name(name: &str, what: &'static str, bus: BusLabel, iface: Option<&
 }
 
 /// Map a [`zbus::fdo::Error`] into a secret-free [`IpcError`].
+///
+/// ```
+/// use ouro_ipc::{BusLabel, IpcError, ServiceUnknownReason, map_fdo_error};
+///
+/// let err = zbus::fdo::Error::ServiceUnknown("secret remote detail".into());
+/// let mapped = map_fdo_error(&err, "power", BusLabel::System, None);
+/// assert!(matches!(
+///     mapped,
+///     IpcError::ServiceUnknown {
+///         what: "power",
+///         reason: ServiceUnknownReason::NotRunning,
+///     }
+/// ));
+/// assert!(!mapped.to_string().contains("secret"));
+/// ```
 #[must_use]
 pub fn map_fdo_error(
     err: &fdo::Error,
@@ -384,6 +446,14 @@ pub fn map_fdo_error(
 }
 
 /// Map a [`zbus::Error`] into a secret-free [`IpcError`].
+///
+/// ```
+/// use ouro_ipc::{BusLabel, IpcError, map_zbus_error};
+///
+/// let mapped = map_zbus_error(&zbus::Error::InvalidReply, "network", BusLabel::System, None);
+/// assert!(matches!(mapped, IpcError::BadReply { what: "network", .. }));
+/// assert_eq!(mapped.to_string(), "network: unexpected reply");
+/// ```
 #[must_use]
 pub fn map_zbus_error(
     err: &zbus::Error,
@@ -395,10 +465,17 @@ pub fn map_zbus_error(
         zbus::Error::FDO(fdo_err) => map_fdo_error(fdo_err, what, bus, iface),
         zbus::Error::MethodError(name, _, _) => map_error_name(name.as_str(), what, bus, iface),
         zbus::Error::DBus(dbus_err) => map_error_name(dbus_err.name().as_str(), what, bus, iface),
-        zbus::Error::Unsupported => IpcError::Runtime {
-            what,
-            trace: Trace::capture(),
-        },
+        zbus::Error::Unsupported => {
+            tracing::error!(
+                target: "ouro_ipc",
+                what,
+                "zbus::Error::Unsupported: IPC invoked outside ouro-runtime Exec"
+            );
+            IpcError::Runtime {
+                what,
+                trace: Trace::capture(),
+            }
+        }
         zbus::Error::Address(_) | zbus::Error::Handshake(_) => IpcError::Unavailable {
             what,
             bus,
@@ -446,8 +523,19 @@ pub fn map_zbus_error(
                 },
             }
         }
-        zbus::Error::SignatureMismatch(_, _)
-        | zbus::Error::InvalidReply
+        zbus::Error::SignatureMismatch(sig, _) => {
+            tracing::debug!(
+                target: "ouro_ipc",
+                what,
+                signature = %sig,
+                "unexpected D-Bus reply signature"
+            );
+            IpcError::BadReply {
+                what,
+                trace: Trace::capture(),
+            }
+        }
+        zbus::Error::InvalidReply
         | zbus::Error::IncorrectType
         | zbus::Error::MissingField
         | zbus::Error::InvalidField
@@ -460,7 +548,7 @@ pub fn map_zbus_error(
         | zbus::Error::Utf8(_)
         | zbus::Error::SignatureParse(_)
         | zbus::Error::UnknownFd => {
-            tracing::debug!(target: "ouro_ipc", what, "unexpected D-Bus reply signature or wire shape");
+            tracing::debug!(target: "ouro_ipc", what, "unexpected D-Bus reply wire shape");
             IpcError::BadReply {
                 what,
                 trace: Trace::capture(),
@@ -484,251 +572,5 @@ pub fn map_zbus_error(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use zbus::names::OwnedErrorName;
-
-    const SECRET: &str = "SUPER-SECRET-TOKEN-9999";
-
-    type ErrPred = fn(&IpcError) -> bool;
-
-    #[test]
-    fn fdo_error_mapping_table_and_secret_free_display() {
-        let cases: Vec<(fdo::Error, ErrPred)> = vec![
-            (fdo::Error::ServiceUnknown(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::ServiceUnknown {
-                        reason: ServiceUnknownReason::NotRunning,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::NameHasNoOwner(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::ServiceUnknown {
-                        reason: ServiceUnknownReason::NotRunning,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::SpawnExecFailed(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::ServiceUnknown {
-                        reason: ServiceUnknownReason::Activation,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::SpawnServiceNotFound(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::ServiceUnknown {
-                        reason: ServiceUnknownReason::Activation,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::NoReply(SECRET.into()), |e| {
-                matches!(e, IpcError::Timeout { .. })
-            }),
-            (fdo::Error::Timeout(SECRET.into()), |e| {
-                matches!(e, IpcError::Timeout { .. })
-            }),
-            (fdo::Error::TimedOut(SECRET.into()), |e| {
-                matches!(e, IpcError::Timeout { .. })
-            }),
-            (fdo::Error::AccessDenied(SECRET.into()), |e| {
-                matches!(e, IpcError::Denied { .. })
-            }),
-            (fdo::Error::AuthFailed(SECRET.into()), |e| {
-                matches!(e, IpcError::Denied { .. })
-            }),
-            (
-                fdo::Error::InteractiveAuthorizationRequired(SECRET.into()),
-                |e| matches!(e, IpcError::NeedsInteraction { .. }),
-            ),
-            (fdo::Error::UnknownMethod(SECRET.into()), |e| {
-                matches!(e, IpcError::VersionMismatch { .. })
-            }),
-            (fdo::Error::UnknownInterface(SECRET.into()), |e| {
-                matches!(e, IpcError::VersionMismatch { .. })
-            }),
-            (fdo::Error::LimitsExceeded(SECRET.into()), |e| {
-                matches!(e, IpcError::Limits { .. })
-            }),
-            (fdo::Error::Disconnected(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::Unavailable {
-                        bus: BusLabel::Session,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::NoServer(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::Unavailable {
-                        bus: BusLabel::Session,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::BadAddress(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::Unavailable {
-                        bus: BusLabel::Session,
-                        ..
-                    }
-                )
-            }),
-            (fdo::Error::InvalidSignature(SECRET.into()), |e| {
-                matches!(e, IpcError::BadReply { .. })
-            }),
-            (fdo::Error::InconsistentMessage(SECRET.into()), |e| {
-                matches!(e, IpcError::BadReply { .. })
-            }),
-            (fdo::Error::IOError(SECRET.into()), |e| {
-                matches!(e, IpcError::Io { .. })
-            }),
-            (
-                fdo::Error::Failed(SECRET.into()),
-                |e| matches!(e, IpcError::Remote { name, .. } if name == "org.freedesktop.DBus.Error.Failed"),
-            ),
-        ];
-
-        for (fdo_err, check) in cases {
-            let mapped = map_fdo_error(&fdo_err, "net", BusLabel::Session, Some("org.test.Iface"));
-            let disp = mapped.to_string();
-            assert!(
-                !disp.contains(SECRET),
-                "Display leaked secret for {fdo_err:?}: {disp}"
-            );
-            assert!(disp.starts_with("net: "), "missing what prefix: {disp}");
-            assert!(
-                check(&mapped),
-                "unexpected mapping for {fdo_err:?}: {mapped:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn zbus_error_mapping_table_and_secret_free_display() {
-        let dummy_msg = zbus::Message::method_call("/a", "Ping")
-            .build(&())
-            .expect("dummy msg");
-
-        let method_err = |name: &str| {
-            zbus::Error::MethodError(
-                OwnedErrorName::try_from(name).expect("valid error name"),
-                Some(SECRET.to_owned()),
-                dummy_msg.clone(),
-            )
-        };
-
-        let cases: Vec<(zbus::Error, ErrPred)> = vec![
-            (zbus::Error::Unsupported, |e| {
-                matches!(e, IpcError::Runtime { .. })
-            }),
-            (zbus::Error::Address(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::Unavailable {
-                        bus: BusLabel::System,
-                        ..
-                    }
-                )
-            }),
-            (zbus::Error::Handshake(SECRET.into()), |e| {
-                matches!(
-                    e,
-                    IpcError::Unavailable {
-                        bus: BusLabel::System,
-                        ..
-                    }
-                )
-            }),
-            (zbus::Error::InvalidReply, |e| {
-                matches!(e, IpcError::BadReply { .. })
-            }),
-            (zbus::Error::IncorrectType, |e| {
-                matches!(e, IpcError::BadReply { .. })
-            }),
-            (
-                zbus::Error::SignatureMismatch(zbus::Signature::U32, SECRET.into()),
-                |e| matches!(e, IpcError::BadReply { .. }),
-            ),
-            (zbus::Error::InvalidObjectPath, |e| {
-                matches!(e, IpcError::InvalidTarget { .. })
-            }),
-            (
-                zbus::Error::InputOutput(Arc::new(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    SECRET,
-                ))),
-                |e| matches!(e, IpcError::Unavailable { .. }),
-            ),
-            (
-                zbus::Error::InputOutput(Arc::new(io::Error::from_raw_os_error(24))),
-                |e| matches!(e, IpcError::Io { .. }),
-            ),
-            (
-                method_err("org.freedesktop.DBus.Error.ServiceUnknown"),
-                |e| {
-                    matches!(
-                        e,
-                        IpcError::ServiceUnknown {
-                            reason: ServiceUnknownReason::NotRunning,
-                            ..
-                        }
-                    )
-                },
-            ),
-            (
-                method_err("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"),
-                |e| matches!(e, IpcError::NeedsInteraction { .. }),
-            ),
-            (
-                method_err("tech.moins.Ouro.Privileged.Error.NotAuthorized"),
-                |e| matches!(e, IpcError::NotAuthorized { .. }),
-            ),
-            (
-                method_err("org.freedesktop.PolicyKit1.Error.NotAuthorized"),
-                |e| matches!(e, IpcError::NotAuthorized { .. }),
-            ),
-            (method_err("org.freedesktop.DBus.Error.AccessDenied"), |e| {
-                matches!(e, IpcError::Denied { .. })
-            }),
-            (method_err("org.freedesktop.DBus.Error.NoReply"), |e| {
-                matches!(e, IpcError::Timeout { .. })
-            }),
-            (
-                method_err("org.freedesktop.DBus.Error.LimitsExceeded"),
-                |e| matches!(e, IpcError::Limits { .. }),
-            ),
-            (
-                method_err("org.example.CustomError"),
-                |e| matches!(e, IpcError::Remote { name, .. } if name == "org.example.CustomError"),
-            ),
-        ];
-
-        for (zerr, check) in cases {
-            let mapped = map_zbus_error(&zerr, "sys", BusLabel::System, Some("org.test.Iface"));
-            let disp = mapped.to_string();
-            assert!(
-                !disp.contains(SECRET),
-                "Display leaked secret for {zerr:?}: {disp}"
-            );
-            assert!(disp.starts_with("sys: "), "missing what prefix: {disp}");
-            assert!(
-                check(&mapped),
-                "unexpected mapping for {zerr:?}: {mapped:?}"
-            );
-        }
-    }
-}
+#[path = "error_tests.rs"]
+mod tests;

@@ -1,10 +1,7 @@
 //! Internal connection lifecycle, lazy reconnect, and uncached proxy call helpers.
 
-use std::future::Future;
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::task::{Context, Waker};
 use std::time::Duration;
 
 use ouro_runtime::error::Trace;
@@ -103,13 +100,6 @@ pub(crate) struct CallSpec<'a> {
     pub(crate) deadline: Duration,
 }
 
-fn is_conn_closed(conn: &zbus::Connection) -> bool {
-    let fut = pin!(conn.closed());
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    fut.poll(&mut cx).is_ready()
-}
-
 async fn build_connection(kind: &BusKind) -> zbus::Result<zbus::Connection> {
     match kind {
         BusKind::System => zbus::connection::Builder::system().build().await,
@@ -160,7 +150,7 @@ pub(crate) async fn get_or_connect(
 
     let mut guard = inner.conn.lock().await;
     if let Some(existing) = guard.as_ref() {
-        if !is_conn_closed(existing) {
+        if !existing.is_closed() {
             return Ok(existing.clone());
         }
         *guard = None;
